@@ -79,7 +79,7 @@ optim:
 data:
   train_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_train_augmented.json
   holdout_ids_path: /content/drive/MyDrive/tau2_opd/data/holdout_ids.json
-  official_task_ratio: 0.50
+  official_task_ratio: 0.30
   dev_probe_num_tasks: 8
   dev_probe_synth_tasks: 8
   dev_probe_every_steps: 5

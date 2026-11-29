@@ -587,7 +587,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertFalse(c1.optim.use_8bit_adam)
         self.assertEqual(c1.optim.total_steps, 60)
         self.assertEqual(c1.optim.ppo_epochs, 3)
-        self.assertAlmostEqual(c1.data.official_task_ratio, 0.50)
+        self.assertAlmostEqual(c1.data.official_task_ratio, 0.30)
         self.assertIsNone(c1.checkpoint.init_adapter_path)
         self.assertEqual(c1.data.dev_probe_num_tasks, 8)
         self.assertEqual(c1.data.dev_probe_synth_tasks, 8)
