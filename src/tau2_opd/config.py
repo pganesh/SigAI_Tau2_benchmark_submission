@@ -88,6 +88,7 @@ class LossConfig:
 @dataclass
 class OptimConfig:
     lr: float = 2.5e-5
+    min_lr_ratio: float = 0.05
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     total_steps: int = 15

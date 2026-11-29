@@ -49,36 +49,37 @@ rollout:
 
 loss:
   opsd_weight: 0.0
-  grpo_weight: 1.5
+  grpo_weight: 2.5
   positive_sft_weight: 0.12
   correction_sft_weight: 0.0
   correction_think_weight: 0.0
   hint_distill_enabled: true
   hint_rollouts_per_task: 4
-  hint_sft_weight: 0.25
+  hint_sft_weight: 0.45
   max_hint_wins_per_task: 1
   opsd_adv_clip: 3.0
   gate_opsd_by_first_error_turn: true
   normalize_by_active_tokens: true
   clip_low: 0.20
   clip_high: 0.28
-  kl_ref_weight: 0.04
+  kl_ref_weight: 0.01
   chunk_size: 512
   skip_all_pass_groups: true
 
 optim:
-  lr: 3.5e-5
+  lr: 5.0e-5
+  min_lr_ratio: 0.25
   weight_decay: 0.01
   max_grad_norm: 1.0
-  total_steps: 25
-  warmup_steps: 2
-  ppo_epochs: 2
+  total_steps: 60
+  warmup_steps: 3
+  ppo_epochs: 3
   use_8bit_adam: false
 
 data:
   train_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_train_augmented.json
   holdout_ids_path: /content/drive/MyDrive/tau2_opd/data/holdout_ids.json
-  official_task_ratio: 0.35
+  official_task_ratio: 0.50
   dev_probe_num_tasks: 8
   dev_probe_synth_tasks: 8
   dev_probe_every_steps: 5
@@ -97,7 +98,7 @@ replay:
   replay_kl_weight: 0.0
 
 checkpoint:
-  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_airline
+  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_airline_v4_scratch
   init_adapter_path: null
   save_every_steps: 5
   export_frozen_name: airline_frozen

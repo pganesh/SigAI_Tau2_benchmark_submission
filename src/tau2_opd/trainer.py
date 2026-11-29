@@ -354,11 +354,21 @@ class SingleGPUContinualTrainer:
         )
         base.config.use_cache = False
 
-        # Check for Drive auto-resume checkpoint first, then init_adapter_path (Stage 2)
+        # Check for Drive auto-resume checkpoint first, then init_adapter_path (warm-start / Stage 2)
         resume_adapter = self._find_latest_resume_adapter()
         init_path = resume_adapter or self.cfg.checkpoint.init_adapter_path
 
+        if resume_adapter is None and self.cfg.checkpoint.init_adapter_path:
+            if not Path(self.cfg.checkpoint.init_adapter_path).exists():
+                raise FileNotFoundError(
+                    f"Configured checkpoint.init_adapter_path does not exist: "
+                    f"{self.cfg.checkpoint.init_adapter_path}. "
+                    f"Archive/verify the source checkpoint on Drive before warm-starting!"
+                )
+
         if init_path and Path(init_path).exists():
+            mode_lbl = "Resuming" if resume_adapter is not None else "Warm-starting"
+            print(f"[init] {mode_lbl} student LoRA from: {init_path}", flush=True)
             self.model = PeftModel.from_pretrained(
                 base, str(init_path), adapter_name="student", is_trainable=True
             )
@@ -407,13 +417,16 @@ class SingleGPUContinualTrainer:
                     weight_decay=self.cfg.optim.weight_decay,
                 )
 
+        min_ratio = max(0.0, min(1.0, float(self.cfg.optim.min_lr_ratio)))
+
         def lr_lambda(current_step: int) -> float:
             if current_step < self.cfg.optim.warmup_steps:
                 return float(current_step + 1) / float(max(1, self.cfg.optim.warmup_steps))
             progress = (current_step - self.cfg.optim.warmup_steps) / float(
                 max(1, self.cfg.optim.total_steps - self.cfg.optim.warmup_steps)
             )
-            return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+            cos_val = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+            return min_ratio + (1.0 - min_ratio) * cos_val
 
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda)
 
