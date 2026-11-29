@@ -1,0 +1,20 @@
+# Local environments & caches
+.venv/
+.tools/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Secrets
+.env
+.env.*
+
+# Generated local datasets & checkpoints
+data/
+dist/
+checkpoints/
+*.jsonl
+
+# macOS
+.DS_Store

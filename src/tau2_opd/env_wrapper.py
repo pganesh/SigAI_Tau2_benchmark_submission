@@ -1,0 +1,613 @@
+"""Async wrapper around tau2-bench (Airline + dual-control Telecom).
+
+Handles:
+  - Running multi-turn rollouts against `sierra-research/tau2-bench` environments.
+  - Using `gemini-4-hydrogen` (train) or `gemini-4-neon` (eval) as the user simulator,
+    including Telecom's dual-control user-side device tools.
+  - Parsing Qwen3 `<tool_call>...</tool_call>` outputs into structured tool calls.
+  - Recording `ChatTurn` lists with exact assistant token IDs & logprobs while
+    keeping user messages, user-side tool invocations, and tool results cleanly
+    tagged so `masking.py` assigns mask=0 to all non-assistant tokens.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .config import UserSimConfig
+from .critic import is_fatal_api_error, resolve_gemini_api_key
+from .masking import ChatTurn
+
+
+@dataclass
+class AgentStepOutput:
+    """Output returned by the policy (vLLM or mock) for one assistant turn."""
+
+    text: str
+    token_ids: Optional[List[int]] = None
+    logprobs: Optional[List[float]] = None
+    token_mask: Optional[List[int]] = None  # 1 on model-generated tokens, 0 on forced-close tokens
+    forced_close_think: bool = False  # True when rollout hit max_think_tokens_per_turn without </think>
+
+
+PolicyFn = Callable[[List[Dict[str, str]]], Awaitable[AgentStepOutput]]
+
+
+@dataclass
+class EpisodeResult:
+    """Full trajectory + binary reward + evaluation metadata for one rollout."""
+
+    task_id: str
+    domain: str
+    reward: float
+    turns: List[ChatTurn]
+    policy_text: str
+    expected_actions: List[Dict[str, Any]] = field(default_factory=list)
+    eval_details: Dict[str, Any] = field(default_factory=dict)
+    num_assistant_turns: int = 0
+    terminated_reason: str = "done"
+
+
+TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", flags=re.DOTALL)
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL)
+
+
+def parse_qwen3_tool_calls(assistant_text: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Extract Qwen3 `<tool_call>{...}</tool_call>` calls and visible user reply.
+
+    Strips `<think>...</think>` before sending visible content to the user simulator
+    so the simulated user never sees the agent's private chain-of-thought.
+    """
+    no_think = THINK_BLOCK_RE.sub("", assistant_text).strip()
+    tool_calls: List[Dict[str, Any]] = []
+    for match in TOOL_CALL_RE.finditer(no_think):
+        try:
+            payload = json.loads(match.group(1))
+            if isinstance(payload, dict) and "name" in payload:
+                tool_calls.append(
+                    {
+                        "name": str(payload["name"]),
+                        "arguments": payload.get("arguments", {}),
+                    }
+                )
+        except json.JSONDecodeError:
+            continue
+
+    visible_text = TOOL_CALL_RE.sub("", no_think).strip()
+    return visible_text, tool_calls
+
+
+def format_tools_for_system_prompt(
+    policy_text: str, tool_schemas: Sequence[Dict[str, Any]]
+) -> str:
+    """Build Qwen3 system prompt with domain policy + JSON tool declarations."""
+    tools_json = json.dumps(list(tool_schemas), indent=2, ensure_ascii=False)
+    return (
+        "You are a helpful, strictly policy-compliant customer service agent.\n"
+        "Follow every rule in the domain policy below carefully. Always verify "
+        "constraints and obtain explicit user confirmation before any state-changing action.\n\n"
+        f"# Domain Policy\n{policy_text}\n\n"
+        "# Available Tools\n"
+        "When you need to call a tool, output one or more tool call blocks in this exact format:\n"
+        "<tool_call>\n{\"name\": \"tool_name\", \"arguments\": {...}}\n</tool_call>\n"
+        "You may batch multiple independent read-only lookup calls (e.g., checking multiple reservations or searching flights) in the same turn to save turns.\n"
+        "For state-changing actions (booking, updating, cancelling, certificates), always confirm details with the user first.\n"
+        "Do NOT send a message to the user in the same turn as a tool call.\n"
+        f"Tool schemas:\n{tools_json}"
+    )
+
+
+class GeminiUserSimulator:
+    """Fast async user simulator via `google-genai` (supports Telecom user tools)."""
+
+    def __init__(self, cfg: UserSimConfig, eval_mode: bool = False) -> None:
+        self.cfg = cfg
+        self.eval_mode = eval_mode
+        self.model_name = cfg.eval_model if eval_mode else cfg.train_model
+        self._tls = threading.local()
+
+    def _get_client(self) -> Any:
+        client = getattr(self._tls, "client", None)
+        if client is None:
+            from google import genai  # type: ignore
+            from google.genai import types  # type: ignore
+
+            client = genai.Client(
+                api_key=resolve_gemini_api_key(),
+                http_options=types.HttpOptions(timeout=60_000),
+            )
+            self._tls.client = client
+        return client
+
+    def _step_sync(
+        self,
+        user_system_prompt: str,
+        history: List[Dict[str, str]],
+        user_tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        from google.genai import types  # type: ignore
+
+        client = self._get_client()
+        contents = []
+        for msg in history:
+            role = "model" if msg["role"] == "user" else "user"
+            text = (msg.get("content") or "").strip() or "(empty message)"
+            # Merge consecutive same-role turns so Gemini always sees alternating user/model
+            if contents and contents[-1].role == role:
+                contents[-1].parts.append(types.Part.from_text(text=text))
+            else:
+                contents.append(
+                    types.Content(role=role, parts=[types.Part.from_text(text=text)])
+                )
+        if not contents or contents[-1].role != "user":
+            contents.append(
+                types.Content(role="user", parts=[types.Part.from_text(text="(continue)")])
+            )
+
+        sys_text = user_system_prompt
+        if user_tools:
+            sys_text += (
+                "\n\nYou also have phone/device tools you MUST call whenever the agent asks you "
+                "to check settings, toggle a setting, run a test, or perform a device action "
+                "(never invent or guess device state). To invoke a device tool, output:\n"
+                "<user_tool_call>{\"name\": \"...\", \"arguments\": {...}}</user_tool_call>\n"
+                "After you receive a [SYSTEM DEVICE OUTPUT] message, report those exact results "
+                "clearly to the support agent.\n"
+                f"Device tool schemas:\n{json.dumps(user_tools, ensure_ascii=False)}"
+            )
+
+        gen_kwargs: Dict[str, Any] = {
+            "system_instruction": sys_text,
+            "temperature": self.cfg.temperature,
+            "max_output_tokens": 1024,
+        }
+        # Keep train user-sim fast (minimal thinking) so 32-episode batches don't stall
+        if hasattr(types, "ThinkingConfig"):
+            try:
+                gen_kwargs["thinking_config"] = types.ThinkingConfig(
+                    thinking_level="low" if self.eval_mode else "minimal"
+                )
+            except TypeError:
+                pass
+
+        raw = ""
+        native_tool_calls: List[Dict[str, Any]] = []
+        last_err: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                resp = client.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**gen_kwargs),
+                )
+                text_parts: List[str] = []
+                native_tool_calls = []
+                candidates = getattr(resp, "candidates", None) or []
+                if candidates and getattr(candidates[0], "content", None):
+                    for part in getattr(candidates[0].content, "parts", None) or []:
+                        if getattr(part, "thought", False):
+                            continue
+                        if getattr(part, "text", None):
+                            text_parts.append(str(part.text))
+                        fc = getattr(part, "function_call", None)
+                        if fc is not None and getattr(fc, "name", None):
+                            fc_args = getattr(fc, "args", None)
+                            native_tool_calls.append(
+                                {
+                                    "name": str(fc.name),
+                                    "arguments": dict(fc_args) if isinstance(fc_args, dict) else {},
+                                }
+                            )
+                raw = "\n".join(text_parts).strip()
+                if not raw and not native_tool_calls:
+                    raw = (getattr(resp, "text", None) or "").strip()
+                last_err = None
+                break
+            except Exception as exc:
+                if "thinking" in str(exc).lower() and "thinking_config" in gen_kwargs:
+                    gen_kwargs.pop("thinking_config", None)
+                    continue
+                if is_fatal_api_error(exc):
+                    raise RuntimeError(
+                        f"Fatal Gemini user-simulator API error on '{self.model_name}': {exc}"
+                    ) from exc
+                last_err = exc
+                time.sleep(1.5 * (attempt + 1))
+
+        if last_err is not None and not raw and not native_tool_calls:
+            print(
+                f"[warn] User simulator ({self.model_name}) failed after 3 retries: {last_err}",
+                flush=True,
+            )
+            raw = "Okay, thank you. ###STOP###"
+
+        # Parse optional Telecom user-side tool calls (both native function_call and XML tags)
+        user_tool_calls: List[Dict[str, Any]] = list(native_tool_calls)
+        for m in re.finditer(
+            r"<user_tool_call>\s*(\{.*?\})\s*</user_tool_call>", raw, flags=re.DOTALL
+        ):
+            try:
+                parsed = json.loads(m.group(1))
+                if isinstance(parsed, dict) and "name" in parsed:
+                    user_tool_calls.append(parsed)
+            except json.JSONDecodeError:
+                continue
+
+        clean_text = re.sub(
+            r"<user_tool_call>.*?</user_tool_call>", "", raw, flags=re.DOTALL
+        ).strip()
+        return clean_text, user_tool_calls
+
+    async def respond(
+        self,
+        user_system_prompt: str,
+        history: List[Dict[str, str]],
+        user_tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        return await asyncio.to_thread(
+            self._step_sync, user_system_prompt, history, user_tools
+        )
+
+
+class Tau2DomainRunner:
+    """Runs multi-turn episodes against `tau2-bench` Airline or Telecom tasks.
+
+    Uses `tau2`'s official domain registry (`tau2.registry.registry`) to execute
+    agent tools, Telecom user-side tools, and official DB/assertion evaluators.
+    """
+
+    def __init__(
+        self,
+        domain: str,
+        user_sim_cfg: UserSimConfig,
+        eval_mode: bool = False,
+    ) -> None:
+        self.domain = domain
+        self.user_sim_cfg = user_sim_cfg
+        self.user_sim = GeminiUserSimulator(user_sim_cfg, eval_mode=eval_mode)
+
+    def _build_tau2_env(self, task_dict: Dict[str, Any]) -> Any:
+        """Instantiate the official tau2-bench environment for this task."""
+        from .data_gen import ensure_tau2_data_dir
+
+        ensure_tau2_data_dir()
+        try:
+            from tau2.data_model.tasks import Task  # type: ignore
+            from tau2.registry import registry  # type: ignore
+        except ImportError as exc:
+            raise ImportError(
+                "tau2-bench is not installed. Run:\n"
+                '  pip install "git+https://github.com/sierra-research/tau2-bench.git"'
+            ) from exc
+
+        env_constructor = registry.get_env_constructor(self.domain)
+        env = env_constructor()
+        if hasattr(env, "set_state") and task_dict.get("initial_state"):
+            task_obj = Task.model_validate(task_dict)
+            init_state = task_obj.initial_state
+            if init_state is not None:
+                env.set_state(
+                    initialization_data=init_state.initialization_data,
+                    initialization_actions=init_state.initialization_actions,
+                    message_history=list(init_state.message_history or []),
+                )
+        return env
+
+    def _evaluate_tau2(
+        self,
+        env: Any,
+        task_dict: Dict[str, Any],
+        executed_actions: List[Dict[str, Any]],
+        assistant_visible_replies: Optional[List[str]] = None,
+    ) -> Tuple[float, Dict[str, Any]]:
+        """Evaluate final DB state, ENV_ASSERTION (Telecom), & COMMUNICATE per tau2-bench."""
+        try:
+            from tau2.data_model.tasks import RewardType, Task  # type: ignore
+
+            task_obj = Task.model_validate(task_dict)
+            criteria = task_obj.evaluation_criteria
+            if criteria is None:
+                return 1.0, {"note": "No evaluation criteria"}
+
+            reward_basis = list(criteria.reward_basis or [RewardType.DB])
+            reward = 1.0
+            details: Dict[str, Any] = {
+                "reward_basis": [str(r) for r in reward_basis],
+                "executed_actions": executed_actions,
+            }
+
+            # 1. DB state check (Airline + DB-based tasks)
+            if RewardType.DB in reward_basis:
+                gold_env = self._build_tau2_env(task_dict)
+                for act in criteria.actions or []:
+                    if hasattr(gold_env, "make_tool_call"):
+                        gold_env.make_tool_call(
+                            tool_name=act.name,
+                            requestor=act.requestor,
+                            **act.arguments,
+                        )
+                    elif act.requestor == "user" and hasattr(gold_env, "use_user_tool"):
+                        gold_env.use_user_tool(act.name, **act.arguments)
+                    else:
+                        gold_env.use_tool(act.name, **act.arguments)
+
+                actual_hash = env.get_db_hash() if hasattr(env, "get_db_hash") else None
+                gold_hash = gold_env.get_db_hash() if hasattr(gold_env, "get_db_hash") else None
+                db_match = actual_hash == gold_hash
+
+                user_db_match = True
+                if hasattr(env, "get_user_db_hash") and hasattr(gold_env, "get_user_db_hash"):
+                    user_db_match = env.get_user_db_hash() == gold_env.get_user_db_hash()
+
+                db_ok = bool(db_match and user_db_match)
+                details["db_match"] = db_match
+                details["user_db_match"] = user_db_match
+                if not db_ok:
+                    reward = 0.0
+
+            # 2. Environment assertions (Telecom dual-control!)
+            if RewardType.ENV_ASSERTION in reward_basis:
+                assertion_results = []
+                for assertion in criteria.env_assertions or []:
+                    met = bool(
+                        env.run_env_assertion(assertion, raise_assertion_error=False)
+                    )
+                    assertion_results.append(
+                        {
+                            "func_name": assertion.func_name,
+                            "arguments": assertion.arguments,
+                            "met": met,
+                        }
+                    )
+                    if not met:
+                        reward = 0.0
+                details["env_assertions"] = assertion_results
+
+            # 3. Communicate info check (exact substring/number communicated to user)
+            if RewardType.COMMUNICATE in reward_basis and criteria.communicate_info:
+                joined_replies = "\n".join(assistant_visible_replies or []).lower()
+                missing = [
+                    info
+                    for info in criteria.communicate_info
+                    if str(info).lower().replace(",", "")
+                    not in joined_replies.replace(",", "")
+                ]
+                details["missing_communicate_info"] = missing
+                if missing:
+                    reward = 0.0
+
+            return reward, details
+        except Exception as exc:
+            return 0.0, {"eval_error": str(exc), "executed_actions": executed_actions}
+
+    async def run_episode(
+        self,
+        task_dict: Dict[str, Any],
+        policy_fn: PolicyFn,
+        extra_system_guidance: Optional[str] = None,
+    ) -> EpisodeResult:
+        """Execute one full multi-turn episode and return masked-ready ChatTurns.
+
+        When `extra_system_guidance` is provided (Hint-Guided Verified Self-Distillation),
+        the model sees `base_system_prompt + extra_system_guidance` during the rollout,
+        while `turns[0]` records the clean unguided `base_system_prompt` so downstream
+        self-distillation trains the student to solve the task WITHOUT the hint.
+        """
+        env = self._build_tau2_env(task_dict)
+        policy_text = env.get_policy() if hasattr(env, "get_policy") else ""
+        tool_schemas = [
+            t.openai_schema if hasattr(t, "openai_schema") else dict(t)
+            for t in (env.get_tools() if hasattr(env, "get_tools") else [])
+        ]
+        user_tool_schemas: Optional[List[Dict[str, Any]]] = None
+        if hasattr(env, "get_user_tools") and getattr(env, "user_tools", None) is not None:
+            try:
+                u_tools = env.get_user_tools()
+            except ValueError:
+                u_tools = None
+            if u_tools:
+                user_tool_schemas = [
+                    t.openai_schema if hasattr(t, "openai_schema") else dict(t)
+                    for t in u_tools
+                ]
+
+        base_system_prompt = format_tools_for_system_prompt(policy_text, tool_schemas)
+        agent_system_prompt = (
+            f"{base_system_prompt}\n\n{extra_system_guidance.strip()}"
+            if extra_system_guidance and extra_system_guidance.strip()
+            else base_system_prompt
+        )
+        user_scenario = task_dict.get("user_scenario", {})
+        user_instructions = (
+            user_scenario.get("instructions")
+            if isinstance(user_scenario, dict)
+            else str(user_scenario)
+        )
+        user_sys_prompt = (
+            "You are simulating a customer interacting with a support agent.\n"
+            "Stay strictly in character, reveal details naturally as asked, and end "
+            "the conversation with ###STOP### once your goal is completely resolved "
+            "or the agent definitively refuses per policy.\n\n"
+            f"Your scenario & instructions:\n{json.dumps(user_instructions, ensure_ascii=False)}"
+        )
+
+        turns: List[ChatTurn] = [ChatTurn(role="system", content=base_system_prompt)]
+        agent_messages: List[Dict[str, str]] = [
+            {"role": "system", "content": agent_system_prompt}
+        ]
+        user_visible_history: List[Dict[str, str]] = []
+        executed_actions: List[Dict[str, Any]] = []
+
+        # Kick off with the user's opening message
+        opening, u_calls = await self.user_sim.respond(
+            user_sys_prompt,
+            [{"role": "assistant", "content": "Hi! How can I help you today?"}],
+            user_tools=user_tool_schemas,
+        )
+        turns.append(ChatTurn(role="user", content=opening))
+        agent_messages.append({"role": "user", "content": opening})
+        user_visible_history.append({"role": "user", "content": opening})
+
+        assistant_turn_idx = 0
+        terminated_reason = "max_turns"
+
+        for _ in range(self.user_sim_cfg.max_turns):
+            step_out = await policy_fn(agent_messages)
+            if not step_out.text and not step_out.token_ids:
+                terminated_reason = "context_limit"
+                break
+            visible_reply, agent_tool_calls = parse_qwen3_tool_calls(step_out.text)
+
+            turns.append(
+                ChatTurn(
+                    role="assistant",
+                    content=step_out.text,
+                    assistant_turn_idx=assistant_turn_idx,
+                    rollout_token_ids=step_out.token_ids,
+                    rollout_logprobs=step_out.logprobs,
+                    rollout_token_mask=step_out.token_mask,
+                    tool_calls=agent_tool_calls or None,
+                    forced_close_think=step_out.forced_close_think,
+                )
+            )
+            agent_messages.append({"role": "assistant", "content": step_out.text})
+            assistant_turn_idx += 1
+
+            # Case 1: Agent invoked one or more backend domain tools
+            if agent_tool_calls:
+                transferred = False
+                for call in agent_tool_calls:
+                    name = call["name"]
+                    args = call.get("arguments", {})
+                    try:
+                        tool_res = env.use_tool(name, **args)
+                        res_str = (
+                            tool_res
+                            if isinstance(tool_res, str)
+                            else json.dumps(tool_res, ensure_ascii=False, default=str)
+                        )
+                    except Exception as exc:
+                        res_str = json.dumps({"error": str(exc)})
+                    executed_actions.append(
+                        {"requestor": "assistant", "name": name, "arguments": args}
+                    )
+                    turns.append(ChatTurn(role="tool", content=res_str))
+                    agent_messages.append(
+                        {"role": "user", "content": f"<tool_response>\n{res_str}\n</tool_response>"}
+                    )
+                    if name == "transfer_to_human_agents":
+                        transferred = True
+                if transferred:
+                    terminated_reason = "agent_transfer"
+                    break
+                continue
+
+            # Case 2: Agent replied to user
+            user_visible_history.append({"role": "assistant", "content": visible_reply})
+            user_reply, user_tool_calls = await self.user_sim.respond(
+                user_sys_prompt, user_visible_history, user_tools=user_tool_schemas
+            )
+
+            # Handle Telecom dual-control user-side device tool calls (mask=0!)
+            # Allow up to 3 chained device tool calls and ALWAYS feed outputs back to user_sim
+            for _ in range(3):
+                if not (user_tool_calls and hasattr(env, "use_user_tool")):
+                    break
+                called_desc = ", ".join(
+                    f"{c['name']}({json.dumps(c.get('arguments', {}), ensure_ascii=False)})"
+                    for c in user_tool_calls
+                )
+                user_visible_history.append(
+                    {
+                        "role": "user",
+                        "content": f"{user_reply}\n[Called device tools: {called_desc}]".strip(),
+                    }
+                )
+                tool_feedback_parts: List[str] = []
+                for ucall in user_tool_calls:
+                    uname = ucall["name"]
+                    uargs = ucall.get("arguments", {})
+                    try:
+                        ures = env.use_user_tool(uname, **uargs)
+                        ures_str = (
+                            ures
+                            if isinstance(ures, str)
+                            else json.dumps(ures, ensure_ascii=False, default=str)
+                        )
+                    except Exception as exc:
+                        ures_str = json.dumps({"error": str(exc)})
+                    executed_actions.append(
+                        {"requestor": "user", "name": uname, "arguments": uargs}
+                    )
+                    turns.append(
+                        ChatTurn(
+                            role="user_tool_result",
+                            content=f"[User ran device tool `{uname}` -> {ures_str}]",
+                        )
+                    )
+                    tool_feedback_parts.append(f"Device tool `{uname}` result: {ures_str}")
+                user_visible_history.append(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "[SYSTEM DEVICE OUTPUT — report these exact results to the support agent, "
+                            "or call another device tool if needed]\n"
+                            + "\n".join(tool_feedback_parts)
+                        ),
+                    }
+                )
+                user_reply, user_tool_calls = await self.user_sim.respond(
+                    user_sys_prompt, user_visible_history, user_tools=user_tool_schemas
+                )
+
+            if "###STOP###" in user_reply:
+                clean_stop = user_reply.replace("###STOP###", "").strip()
+                if clean_stop:
+                    turns.append(ChatTurn(role="user", content=clean_stop))
+                terminated_reason = "user_stop"
+                break
+
+            turns.append(ChatTurn(role="user", content=user_reply))
+            agent_messages.append({"role": "user", "content": user_reply})
+            user_visible_history.append({"role": "user", "content": user_reply})
+
+        assistant_visible_replies = [
+            m["content"]
+            for m in user_visible_history
+            if m.get("role") == "assistant"
+            and not str(m.get("content", "")).startswith("[SYSTEM DEVICE OUTPUT")
+        ]
+        reward, eval_details = self._evaluate_tau2(
+            env,
+            task_dict,
+            executed_actions,
+            assistant_visible_replies=assistant_visible_replies,
+        )
+        # Match official tau2-bench evaluate_simulation: premature termination
+        # (max_turns or context_limit) always yields reward = 0.0 so RL never rewards looping.
+        if terminated_reason not in ("user_stop", "agent_transfer") and reward > 0.0:
+            eval_details["terminated_zeroed"] = True
+            eval_details["pre_termination_reward"] = reward
+            reward = 0.0
+        expected_actions = (
+            task_dict.get("evaluation_criteria", {}).get("actions")
+            or task_dict.get("expected_actions")
+            or []
+        )
+        return EpisodeResult(
+            task_id=str(task_dict.get("id", "unknown")),
+            domain=self.domain,
+            reward=reward,
+            turns=turns,
+            policy_text=policy_text,
+            expected_actions=expected_actions,
+            eval_details=eval_details,
+            num_assistant_turns=assistant_turn_idx,
+            terminated_reason=terminated_reason,
+        )

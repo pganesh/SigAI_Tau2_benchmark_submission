@@ -1,0 +1,15 @@
+# Install on Colab Ultra (1x A100/H100 80GB)
+google-genai>=1.0.0
+pyyaml>=6.0
+pydantic>=2.7
+transformers>=4.51.0
+peft>=0.14.0
+accelerate>=1.2.0
+bitsandbytes>=0.45.0
+vllm>=0.8.0
+torchao>=0.16.0
+liger-kernel>=0.5.0
+tqdm>=4.66.0
+pytest>=8.0.0
+# tau2-bench installed directly from Sierra Research repo:
+# pip install "git+https://github.com/sierra-research/tau2-bench.git"

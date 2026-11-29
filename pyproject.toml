@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tau2-opd-continual"
+version = "0.1.0"
+description = "Continual learning for tau2-bench Airline -> Telecom using Frontier-Guided On-Policy Self-Distillation (OPSD) + GRPO on a single 80GB GPU."
+requires-python = ">=3.9"
+dependencies = [
+    "pyyaml>=6.0",
+    "pydantic>=2.7",
+    "google-genai>=1.0.0",
+]
+
+[project.optional-dependencies]
+colab = [
+    "torch>=2.4.0",
+    "transformers>=4.51.0",
+    "peft>=0.14.0",
+    "accelerate>=1.2.0",
+    "bitsandbytes>=0.45.0",
+    "vllm>=0.8.0",
+    "liger-kernel>=0.5.0",
+    "tqdm>=4.66.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

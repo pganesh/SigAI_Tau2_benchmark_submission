@@ -1,0 +1,89 @@
+stage_name: stage2_telecom_replay
+domain: telecom
+
+model:
+  base_model_id: Qwen/Qwen3-14B
+  dtype: bfloat16
+  enable_thinking: true
+  max_think_tokens_per_turn: 1280
+  max_seq_len: 24576
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  lora_target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+critic:
+  provider: google-genai
+  model: gemini-4-neon
+  fallback_model: gemini-4-hydrogen
+  thinking_level: low
+  max_concurrency: 8
+  temperature: 0.2
+  max_output_tokens: 4096
+
+user_sim:
+  provider: google-genai
+  train_model: gemini-3.8-flash
+  eval_model: gemini-4-neon
+  temperature: 0.3
+  max_turns: 16
+
+rollout:
+  tasks_per_step: 6
+  group_size: 4
+  temperature: 0.7
+  top_p: 0.95
+  max_new_tokens_per_turn: 2048
+  vllm_gpu_memory_utilization: 0.80
+  vllm_sleep_level: 1
+  enable_prefix_caching: true
+  max_batch_size: 32
+  batch_wait_ms: 60
+
+loss:
+  opsd_weight: 0.25
+  grpo_weight: 2.0
+  positive_sft_weight: 0.15
+  opsd_adv_clip: 3.0
+  gate_opsd_by_first_error_turn: true
+  normalize_by_active_tokens: true
+  clip_low: 0.20
+  clip_high: 0.28
+  kl_ref_weight: 0.02
+  chunk_size: 512
+  skip_all_pass_groups: false
+
+optim:
+  lr: 1.5e-5
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  total_steps: 50
+  warmup_steps: 5
+  use_8bit_adam: false
+
+data:
+  train_tasks_path: /content/drive/MyDrive/tau2_opd/data/telecom_train_augmented.json
+  holdout_ids_path: /content/drive/MyDrive/tau2_opd/data/holdout_ids.json
+
+replay:
+  enabled: true
+  domain: airline
+  airline_frozen_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_airline/airline_frozen
+  replay_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_train_augmented.json
+  replay_tasks_per_step: 2
+  replay_group_size: 2
+  replay_kl_weight: 0.75
+
+checkpoint:
+  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage2_telecom
+  init_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_airline/airline_frozen
+  save_every_steps: 5
+  export_frozen_name: final_student
+  seed: 137

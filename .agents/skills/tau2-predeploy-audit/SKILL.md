@@ -1,0 +1,54 @@
+---
+name: tau2-predeploy-audit
+description: >-
+  Run the end-to-end pre-deploy audit, Layer-4 synthetic solvability verification,
+  post-run task_diagnostics failure-to-data audit, unit tests, and Colab bundle
+  packaging for tau2-opd-continual (Airline and Telecom stages). Use before
+  building a Colab zip bundle, after modifying data_gen.py/trainer.py/configs,
+  or after receiving logs from a Colab training run.
+---
+
+# tau2-opd-continual Pre-Deploy & Post-Run Audit Runbook
+
+## 1. Post-Run Failure-to-Data Audit (Run First After Any Colab Run)
+Inspect `task_diagnostics.jsonl` alongside the current training dataset:
+
+```bash
+TAU2_DATA_DIR=.tools/tau2_data .venv/bin/python scripts/audit_dataset_coverage.py \
+  --domain airline \
+  --input data/airline_train_augmented.json \
+  --diagnostics /path/to/task_diagnostics.jsonl
+```
+
+Check for:
+- **Synthetic `4/4` all-pass rate `> 35%`** (dataset too easy → add harder slots / curriculum).
+- **Harness regressions `> 2%`** (`max_turns_loop`, `context_limit`, `missing_close_think`).
+- **Top dev/train failure categories** (`premature_transfer`, `wrong_db_mutation`, `wrong_db_args`, `communicate_info_only`) missing targeted synthetic slots.
+
+## 2. Generate & Layer-4 Verify Synthetic Data (When Updating `data_gen.py`)
+1. Dry-run Python DB verification across all scenario slots before spending Gemini tokens.
+2. Generate tasks (strictly excluding locked holdout IDs/users/reservations):
+   ```bash
+   TAU2_DATA_DIR=.tools/tau2_data .venv/bin/python scripts/run_data_gen.py \
+     --output-dir data --airline-synthetic 165 --generator-model gemini-3.8-flash \
+     --concurrency 12 --thinking-level low --overwrite-airline-synthetic --skip-telecom
+   ```
+3. Run Layer-4 end-to-end frontier solvability filter and prune any unsolvable/ambiguous tasks:
+   ```bash
+   TAU2_DATA_DIR=.tools/tau2_data .venv/bin/python scripts/verify_synthetic_solvability.py \
+     --input data/airline_train_augmented.json \
+     --holdout-ids data/holdout_ids.json \
+     --audit-out data/airline_synthetic_solvability_audit.json \
+     --max-concurrency 16 --prune-in-place
+   ```
+
+## 3. Strict Pre-Deploy Coverage Gate & Unit Tests
+```bash
+TAU2_DATA_DIR=.tools/tau2_data .venv/bin/python scripts/audit_dataset_coverage.py \
+  --domain airline --input data/airline_train_augmented.json --strict
+PYTHONPATH=src .venv/bin/pytest -v
+```
+For Stage 2 Telecom, also run `--domain telecom --input data/telecom_train_augmented.json` and check fault-depth (`>=6` actions) and issue-category balance.
+
+## 4. Rebuild & Verify Colab Bundle
+Package `tau2_opd/data/` (`holdout_ids.json`, `airline_train_augmented.json`, `telecom_train_augmented.json`) and `tau2_opd/repo/` (excluding `.env`, `.venv/`, `.tools/`, `__pycache__/`, and `*audit*.json`) into `dist/tau2_opd_colab_bundle.zip`. Verify zero secrets and `assert_no_holdout_leakage()` on both domains before notifying the user.
