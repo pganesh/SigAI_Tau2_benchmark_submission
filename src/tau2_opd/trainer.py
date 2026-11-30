@@ -230,6 +230,29 @@ def classify_episode_failure(ep: EpisodeResult) -> str:
     return "other_failure"
 
 
+def update_adaptive_kl_weight(
+    current_weight: float,
+    kl_ref: float,
+    kl_target: float,
+    min_weight: float = 0.005,
+    max_weight: float = 0.12,
+) -> float:
+    """Proportional-band adaptive KL controller (keeps kl_ref inside the RL sweet spot).
+
+    Disabled (no-op) when `kl_target <= 0` or `kl_ref <= 0`.
+    """
+    if kl_target <= 0.0 or kl_ref <= 0.0:
+        return float(current_weight)
+    lo_w = max(0.0, float(min_weight))
+    hi_w = max(lo_w, float(max_weight))
+    w = float(current_weight)
+    if kl_ref > 1.25 * kl_target:
+        w = min(hi_w, w * 1.35)
+    elif kl_ref < 0.70 * kl_target:
+        w = max(lo_w, w * 0.85)
+    return round(w, 6)
+
+
 class SingleGPUContinualTrainer:
     """Continual Hint-Guided Verified Self-Distillation + Dr.GRPO trainer for 1x 80GB Colab."""
 
@@ -248,6 +271,7 @@ class SingleGPUContinualTrainer:
 
         self.rng = random.Random(cfg.checkpoint.seed)
         self.step = 0
+        self.current_kl_weight: float = float(cfg.loss.kl_ref_weight)
 
         # Load and strictly audit datasets against holdout_ids.json
         all_train_tasks = load_tasks_json(cfg.data.train_tasks_path)
@@ -446,6 +470,8 @@ class SingleGPUContinualTrainer:
                     for k, v in state["task_stats"].items()
                     if isinstance(v, (list, tuple)) and len(v) == 2
                 }
+            if "current_kl_weight" in state:
+                self.current_kl_weight = float(state["current_kl_weight"])
             opt_path = Path(resume_adapter) / "optimizer.pt"
             if opt_path.exists():
                 ckpt = torch.load(opt_path, map_location="cpu")
@@ -532,6 +558,7 @@ class SingleGPUContinualTrainer:
                         "best_dev_step": self.best_dev_step,
                         "best_dev_score": list(self.best_dev_score),
                         "best_ckpt_dir": str(self.best_ckpt_dir) if self.best_ckpt_dir else None,
+                        "current_kl_weight": float(self.current_kl_weight),
                         "task_stats": {k: [v[0], v[1]] for k, v in self.task_stats.items()},
                     },
                     indent=2,
@@ -821,6 +848,10 @@ class SingleGPUContinualTrainer:
         tot_t = 0
         per_task_pass: Dict[str, int] = {}
         fail_causes: Dict[str, int] = {}
+        mut_pass = 0
+        mut_total = 0
+        nonmut_pass = 0
+        nonmut_total = 0
         for idx, e in enumerate(dev_eps):
             m, t = episode_missing_close_think_count(e)
             f_thk, _ = episode_forced_close_think_count(e)
@@ -828,7 +859,18 @@ class SingleGPUContinualTrainer:
             forced_t += f_thk
             tot_t += t
             tid = str(e.task_id)
-            per_task_pass[tid] = per_task_pass.get(tid, 0) + int(e.reward > 0.5)
+            ep_ok = int(e.reward > 0.5)
+            per_task_pass[tid] = per_task_pass.get(tid, 0) + ep_ok
+            has_mut = any(
+                str(a.get("name", "")) in _MUTATING_TOOLS
+                for a in (e.expected_actions or [])
+            )
+            if has_mut:
+                mut_total += 1
+                mut_pass += ep_ok
+            else:
+                nonmut_total += 1
+                nonmut_pass += ep_ok
             cat = classify_episode_failure(e)
             if cat != "pass":
                 fail_causes[cat] = fail_causes.get(cat, 0) + 1
@@ -860,6 +902,8 @@ class SingleGPUContinualTrainer:
                 dtf.write(json.dumps(dev_t_rec, ensure_ascii=False) + "\n")
 
         pass_at_1 = n_pass / n_eps
+        mut_pass_at_1 = mut_pass / max(1, mut_total)
+        nonmut_pass_at_1 = nonmut_pass / max(1, nonmut_total)
         pass_pow_k = sum(1 for v in per_task_pass.values() if v >= trials) / max(1, len(per_task_pass))
         max_turns_rate = n_max_turns / n_eps
         miss_rate = miss_t / max(1, tot_t)
@@ -891,6 +935,8 @@ class SingleGPUContinualTrainer:
         rec = {
             "step": float(step_num),
             "dev_pass_at_1": pass_at_1,
+            "dev_mut_pass_at_1": mut_pass_at_1,
+            "dev_nonmut_pass_at_1": nonmut_pass_at_1,
             "dev_pass_pow_k": pass_pow_k,
             "dev_pass_count": float(n_pass),
             "dev_total_eps": float(len(dev_eps)),
@@ -915,6 +961,7 @@ class SingleGPUContinualTrainer:
         per_task_str = ", ".join(f"{k}:{v}/{trials}" for k, v in sorted(per_task_pass.items()))
         print(
             f"  [dev_probe] step={step_num} dev_pass@1={pass_at_1 * 100:.1f}% ({n_pass}/{len(dev_eps)}) "
+            f"[mut={mut_pass_at_1 * 100:.1f}% ({mut_pass}/{mut_total}) nonmut={nonmut_pass_at_1 * 100:.1f}% ({nonmut_pass}/{nonmut_total})] "
             f"dev_pass^{trials}={pass_pow_k * 100:.1f}% "
             f"max_turns={n_max_turns}/{len(dev_eps)} ctx={n_ctx} "
             f"missing_</think>={miss_t}/{tot_t} ({miss_rate * 100:.1f}%) "
@@ -1118,7 +1165,7 @@ class SingleGPUContinualTrainer:
 
                 # Reference logprobs (base model, zero extra VRAM; assistant-mask filtered for ~5x faster lm_head)
                 ref_lps_cpu: Optional[Any] = None
-                if self.cfg.loss.kl_ref_weight > 0.0:
+                if self.current_kl_weight > 0.0:
                     s_ids = torch.tensor(
                         [student_traj.input_ids], dtype=torch.long, device=device
                     )
@@ -1161,7 +1208,7 @@ class SingleGPUContinualTrainer:
                 if sum(h_traj.assistant_mask) == 0:
                     continue
                 h_ref_lps: Optional[Any] = None
-                if self.cfg.loss.kl_ref_weight > 0.0:
+                if self.current_kl_weight > 0.0:
                     h_ids = torch.tensor(
                         [h_traj.input_ids], dtype=torch.long, device=device
                     )
@@ -1224,6 +1271,7 @@ class SingleGPUContinualTrainer:
         n_replay_updates = max(1, len(scored_replay))
 
         did_step = False
+        kl_w = float(self.current_kl_weight)
         for _epoch in range(ppo_epochs):
             self.optimizer.zero_grad(set_to_none=True)
             epoch_domain_loss = 0.0
@@ -1232,6 +1280,13 @@ class SingleGPUContinualTrainer:
             epoch_kl_ref = 0.0
             epoch_clip = 0.0
             epoch_replay_kl = 0.0
+            epoch_had_grad = False
+            run_sft_this_epoch = _epoch == 0 or not bool(
+                self.cfg.loss.sft_first_epoch_only
+            )
+            epoch_pos_sft_w = (
+                float(self.cfg.loss.positive_sft_weight) if run_sft_this_epoch else 0.0
+            )
 
             for item in scored_domain:
                 traj = item["traj"]
@@ -1258,18 +1313,24 @@ class SingleGPUContinualTrainer:
                     ref_logprobs=ref_lps,
                     clip_low=self.cfg.loss.clip_low,
                     clip_high=self.cfg.loss.clip_high,
-                    kl_ref_weight=self.cfg.loss.kl_ref_weight,
-                    positive_sft_weight=self.cfg.loss.positive_sft_weight,
+                    kl_ref_weight=kl_w,
+                    positive_sft_weight=epoch_pos_sft_w,
                     is_positive_example=bool(item.get("is_pass", False)),
                     normalize_by_active_tokens=self.cfg.loss.normalize_by_active_tokens,
                 )
                 (loss / n_domain_active).backward()
+                epoch_had_grad = True
                 epoch_domain_loss += breakdown.total_loss
                 epoch_kl_ref += breakdown.kl_ref_loss
                 epoch_clip += breakdown.clip_fraction
 
-            # Hint-Guided Verified Self-Distillation (100% native Qwen3 tokens, KL-anchored!)
-            if scored_hint_wins and self.cfg.loss.hint_sft_weight > 0.0:
+            # Hint-Guided Verified Self-Distillation (100% native Qwen3 tokens, KL-anchored;
+            # restricted to epoch 0 when sft_first_epoch_only=True to prevent unclipped NLL compounding!)
+            if (
+                run_sft_this_epoch
+                and scored_hint_wins
+                and self.cfg.loss.hint_sft_weight > 0.0
+            ):
                 for hitem in scored_hint_wins:
                     h_traj = hitem["traj"]
                     h_ids = torch.tensor([h_traj.input_ids], dtype=torch.long, device=device)
@@ -1286,20 +1347,25 @@ class SingleGPUContinualTrainer:
                     )
                     h_nll = -(student_lps * h_mask).sum() / h_denom
                     h_kl = torch.tensor(0.0, device=device, dtype=torch.float32)
-                    if hitem["ref_lps"] is not None and self.cfg.loss.kl_ref_weight > 0.0:
+                    if hitem["ref_lps"] is not None and kl_w > 0.0:
                         ref_lps = hitem["ref_lps"].to(device)
                         delta = (ref_lps - student_lps).clamp(-20.0, 20.0)
                         k3 = torch.exp(delta) - delta - 1.0
                         h_kl = (k3 * h_mask).sum() / h_denom
                     h_total = (
                         self.cfg.loss.hint_sft_weight * h_nll
-                        + self.cfg.loss.kl_ref_weight * h_kl
+                        + kl_w * h_kl
                     )
                     (h_total / n_hint_updates).backward()
+                    epoch_had_grad = True
                     epoch_hint_loss += float(h_nll.detach().item())
 
             # Legacy single-turn correction NLL (disabled by default: correction_sft_weight=0.0)
-            if correction_trajs and self.cfg.loss.correction_sft_weight > 0.0:
+            if (
+                run_sft_this_epoch
+                and correction_trajs
+                and self.cfg.loss.correction_sft_weight > 0.0
+            ):
                 for c_traj in correction_trajs:
                     c_ids = torch.tensor([c_traj.input_ids], dtype=torch.long, device=device)
                     c_w = torch.tensor(
@@ -1320,6 +1386,7 @@ class SingleGPUContinualTrainer:
                     (
                         self.cfg.loss.correction_sft_weight * c_nll / n_corr_updates
                     ).backward()
+                    epoch_had_grad = True
                     epoch_corr_loss += float(c_nll.detach().item())
 
             if self.cfg.replay.enabled and scored_replay:
@@ -1347,9 +1414,10 @@ class SingleGPUContinualTrainer:
                         self.cfg.replay.replay_kl_weight * kl_loss / n_replay_updates
                     )
                     weighted.backward()
+                    epoch_had_grad = True
                     epoch_replay_kl += float(kl_loss.detach().item())
 
-            if scored_domain or scored_hint_wins or correction_trajs or scored_replay:
+            if epoch_had_grad:
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in self.model.parameters() if p.requires_grad],
                     self.cfg.optim.max_grad_norm,
@@ -1358,8 +1426,9 @@ class SingleGPUContinualTrainer:
                 did_step = True
 
             domain_loss_sum = epoch_domain_loss
-            hint_loss_sum = epoch_hint_loss
-            corr_loss_sum = epoch_corr_loss
+            if run_sft_this_epoch:
+                hint_loss_sum = epoch_hint_loss
+                corr_loss_sum = epoch_corr_loss
             kl_ref_sum = epoch_kl_ref
             clip_frac_sum = epoch_clip
             replay_kl_sum = epoch_replay_kl
@@ -1367,6 +1436,16 @@ class SingleGPUContinualTrainer:
         if did_step:
             self.scheduler.step()
             self._save_adapter_for_hotswap()
+
+        mean_kl_ref = kl_ref_sum / n_domain_updates if scored_domain else 0.0
+        if self.cfg.loss.kl_target > 0.0 and mean_kl_ref > 0.0:
+            self.current_kl_weight = update_adaptive_kl_weight(
+                current_weight=self.current_kl_weight,
+                kl_ref=mean_kl_ref,
+                kl_target=self.cfg.loss.kl_target,
+                min_weight=self.cfg.loss.kl_min_weight,
+                max_weight=self.cfg.loss.kl_max_weight,
+            )
 
         all_eps = [ep for grp in domain_groups for ep in grp]
         all_rewards = [ep.reward for ep in all_eps]
@@ -1404,7 +1483,8 @@ class SingleGPUContinualTrainer:
             "hint_kept_wins": float(len(scored_hint_wins)),
             "corr_loss": corr_loss_sum / n_corr_updates if correction_trajs else 0.0,
             "num_corrections": float(len(correction_trajs)),
-            "kl_ref": kl_ref_sum / n_domain_updates if scored_domain else 0.0,
+            "kl_ref": mean_kl_ref,
+            "kl_ref_weight": float(self.current_kl_weight),
             "replay_kl": replay_kl_sum / n_replay_updates if scored_replay else 0.0,
             "clip_fraction": clip_frac_sum / n_domain_updates if scored_domain else 0.0,
             "num_critiques": float(len(critiques)),
@@ -1510,22 +1590,62 @@ class SingleGPUContinualTrainer:
 
     def _sample_domain_batch(self) -> List[Dict[str, Any]]:
         ratio = float(self.cfg.data.official_task_ratio)
+        k = min(self.cfg.rollout.tasks_per_step, len(self.train_tasks))
         if ratio >= 1.0 and self.official_tasks:
             k = min(self.cfg.rollout.tasks_per_step, len(self.official_tasks))
-            return self._weighted_sample(self.official_tasks, k=k)
-        if ratio <= 0.0 and self.synthetic_tasks:
+            batch = self._weighted_sample(self.official_tasks, k=k)
+        elif ratio <= 0.0 and self.synthetic_tasks:
             k = min(self.cfg.rollout.tasks_per_step, len(self.synthetic_tasks))
-            return self._weighted_sample(self.synthetic_tasks, k=k)
-        k = min(self.cfg.rollout.tasks_per_step, len(self.train_tasks))
-        if self.official_tasks and self.synthetic_tasks and 0.0 < ratio < 1.0:
+            batch = self._weighted_sample(self.synthetic_tasks, k=k)
+        elif self.official_tasks and self.synthetic_tasks and 0.0 < ratio < 1.0:
             n_off = min(len(self.official_tasks), max(1, round(k * ratio)))
             n_syn = min(len(self.synthetic_tasks), k - n_off)
             batch = self._weighted_sample(self.official_tasks, k=n_off) + self._weighted_sample(
                 self.synthetic_tasks, k=n_syn
             )
             self.rng.shuffle(batch)
-            return batch
-        return self._weighted_sample(self.train_tasks, k=k)
+        else:
+            batch = self._weighted_sample(self.train_tasks, k=k)
+
+        # Guarantee at least `min_nonmut_per_batch` refusal/non-mutating tasks so
+        # policy-refusal discipline never erodes under mutation-heavy batches.
+        min_nonmut = max(0, int(self.cfg.data.min_nonmut_per_batch))
+        if min_nonmut > 0 and len(batch) > 0:
+            cur_nonmut = sum(1 for t in batch if not task_has_mutating_action(t))
+            need = min_nonmut - cur_nonmut
+            if need > 0:
+                chosen_ids = {str(t.get("id", "")) for t in batch}
+                pool_src = (
+                    self.official_tasks
+                    if ratio >= 1.0 and self.official_tasks
+                    else (
+                        self.synthetic_tasks
+                        if ratio <= 0.0 and self.synthetic_tasks
+                        else self.train_tasks
+                    )
+                )
+                nonmut_avail = [
+                    t
+                    for t in pool_src
+                    if not task_has_mutating_action(t)
+                    and str(t.get("id", "")) not in chosen_ids
+                ]
+                mut_positions = [
+                    i for i, t in enumerate(batch) if task_has_mutating_action(t)
+                ]
+                n_swap = min(need, len(nonmut_avail), len(mut_positions))
+                if n_swap > 0:
+                    # Prefer swapping synthetic mutating slots first to keep official ratio intact
+                    mut_positions.sort(
+                        key=lambda i: (
+                            0 if str(batch[i].get("id", "")).startswith("synth_") else 1
+                        )
+                    )
+                    replacements = self.rng.sample(nonmut_avail, k=n_swap)
+                    for pos, rep in zip(mut_positions[:n_swap], replacements):
+                        batch[pos] = rep
+                    self.rng.shuffle(batch)
+        return batch
 
     def train(self) -> Path:
         """Execute full training loop with Hint-Guided Self-Distillation, T=0.2 dev probe & Drive resume."""
@@ -1611,6 +1731,7 @@ class SingleGPUContinualTrainer:
                 f"hint_solve={int(metrics['hint_solved_tasks'])}/{int(metrics['zero_fail_tasks'])} "
                 f"hint_loss={metrics['hint_loss']:.3f} "
                 f"kl_ref={metrics['kl_ref']:.4f} "
+                f"kl_w={metrics.get('kl_ref_weight', self.current_kl_weight):.4f} "
                 f"clip={metrics['clip_fraction']:.3f} "
                 f"critiques={int(metrics['num_critiques'])}",
                 flush=True,

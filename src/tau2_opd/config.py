@@ -81,6 +81,10 @@ class LossConfig:
     clip_low: float = 0.20
     clip_high: float = 0.28
     kl_ref_weight: float = 0.04
+    kl_target: float = 0.0
+    kl_min_weight: float = 0.005
+    kl_max_weight: float = 0.12
+    sft_first_epoch_only: bool = True
     chunk_size: int = 512
     skip_all_pass_groups: bool = False
 
@@ -110,6 +114,7 @@ class DataConfig:
     dev_probe_user_sim_model: Optional[str] = None
     best_ckpt_min_step: int = 0
     adaptive_task_sampling: bool = True
+    min_nonmut_per_batch: int = 0
 
 
 @dataclass

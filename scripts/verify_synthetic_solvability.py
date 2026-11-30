@@ -197,19 +197,39 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=24)
     parser.add_argument("--max-concurrency", type=int, default=16)
     parser.add_argument("--limit", type=int, default=0, help="Optional cap on synthetic tasks (0=all)")
+    parser.add_argument(
+        "--min-synth-index",
+        type=int,
+        default=0,
+        help="Verify only synthetic tasks with numeric suffix >= this index (preserving earlier verified tasks on --prune-in-place).",
+    )
     parser.add_argument("--prune-in-place", action="store_true")
     args = parser.parse_args()
+
+    import re
 
     all_tasks = load_tasks_json(args.input)
     assert_no_holdout_leakage(all_tasks, args.holdout_ids, domain="airline")
 
     official_tasks = [t for t in all_tasks if str(t.get("id", "")).isdigit()]
-    synth_tasks = [t for t in all_tasks if not str(t.get("id", "")).isdigit()]
+    all_synth_tasks = [t for t in all_tasks if not str(t.get("id", "")).isdigit()]
+
+    def _synth_idx(t: Dict[str, Any]) -> int:
+        m = re.search(r"(\d+)$", str(t.get("id", "")))
+        return int(m.group(1)) if m else 0
+
+    preserved_synth = [
+        t for t in all_synth_tasks if args.min_synth_index > 0 and _synth_idx(t) < args.min_synth_index
+    ]
+    synth_tasks = [
+        t for t in all_synth_tasks if args.min_synth_index <= 0 or _synth_idx(t) >= args.min_synth_index
+    ]
     if args.limit > 0:
         synth_tasks = synth_tasks[: args.limit]
 
     print(
-        f"Loaded {len(all_tasks)} tasks ({len(official_tasks)} official, {len(synth_tasks)} synthetic to verify).",
+        f"Loaded {len(all_tasks)} tasks ({len(official_tasks)} official, "
+        f"{len(preserved_synth)} preserved synthetic, {len(synth_tasks)} synthetic to verify).",
         flush=True,
     )
     preflight_gemini_check([args.tier1_model, args.tier2_model, args.user_sim_model])
@@ -305,11 +325,12 @@ def main() -> None:
     print("Pruned causes: ", dict(fail_cats), flush=True)
 
     if args.prune_in_place and args.limit == 0:
-        merged = official_tasks + kept_synth
+        merged = official_tasks + preserved_synth + kept_synth
         assert_no_holdout_leakage(merged, args.holdout_ids, domain="airline")
         Path(args.input).write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
         print(
-            f"Updated {args.input}: {len(merged)} tasks ({len(official_tasks)} official + {len(kept_synth)} verified synthetic).",
+            f"Updated {args.input}: {len(merged)} tasks ({len(official_tasks)} official + "
+            f"{len(preserved_synth) + len(kept_synth)} verified synthetic).",
             flush=True,
         )
 

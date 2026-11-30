@@ -49,31 +49,35 @@ rollout:
 
 loss:
   opsd_weight: 0.0
-  grpo_weight: 2.5
-  positive_sft_weight: 0.12
+  grpo_weight: 2.0
+  positive_sft_weight: 0.05
   correction_sft_weight: 0.0
   correction_think_weight: 0.0
   hint_distill_enabled: true
   hint_rollouts_per_task: 4
-  hint_sft_weight: 0.45
+  hint_sft_weight: 0.25
   max_hint_wins_per_task: 1
   opsd_adv_clip: 3.0
   gate_opsd_by_first_error_turn: true
   normalize_by_active_tokens: true
   clip_low: 0.20
   clip_high: 0.28
-  kl_ref_weight: 0.01
+  kl_ref_weight: 0.025
+  kl_target: 0.065
+  kl_min_weight: 0.010
+  kl_max_weight: 0.100
+  sft_first_epoch_only: true
   chunk_size: 512
   skip_all_pass_groups: true
 
 optim:
-  lr: 5.0e-5
-  min_lr_ratio: 0.25
+  lr: 3.0e-5
+  min_lr_ratio: 0.20
   weight_decay: 0.01
   max_grad_norm: 1.0
   total_steps: 60
   warmup_steps: 3
-  ppo_epochs: 3
+  ppo_epochs: 2
   use_8bit_adam: false
 
 data:
@@ -88,6 +92,7 @@ data:
   dev_probe_user_sim_model: gemini-3.8-flash
   best_ckpt_min_step: 10
   adaptive_task_sampling: true
+  min_nonmut_per_batch: 2
 
 replay:
   enabled: false
@@ -98,7 +103,7 @@ replay:
   replay_kl_weight: 0.0
 
 checkpoint:
-  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_airline_v4_scratch
+  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_airline_v5_scratch
   init_adapter_path: null
   save_every_steps: 5
   export_frozen_name: airline_frozen

@@ -61,6 +61,12 @@ def main() -> None:
         help="Rebuild synthetic Airline tasks from scratch instead of resuming existing ones.",
     )
     parser.add_argument(
+        "--airline-slot-types",
+        type=str,
+        default="",
+        help="Optional comma-separated Airline slot_type list to target exclusively when appending synthetic tasks.",
+    )
+    parser.add_argument(
         "--skip-airline-synthetic",
         action="store_true",
         help="Lock holdouts and build Telecom split + official Airline train without Gemini API calls.",
@@ -97,6 +103,9 @@ def main() -> None:
         f"with {args.generator_model}, concurrency={args.concurrency}, "
         f"thinking={args.thinking_level}, overwrite={args.overwrite_airline_synthetic})..."
     )
+    slot_filter = [
+        s.strip() for s in args.airline_slot_types.split(",") if s.strip()
+    ] or None
     airline_path = generate_verified_airline_tasks(
         output_dir=args.output_dir,
         num_synthetic=num_synth,
@@ -104,6 +113,7 @@ def main() -> None:
         concurrency=args.concurrency,
         thinking_level=args.thinking_level,
         overwrite=args.overwrite_airline_synthetic,
+        slot_types=slot_filter,
     )
     print(f"  -> Wrote {airline_path}")
 

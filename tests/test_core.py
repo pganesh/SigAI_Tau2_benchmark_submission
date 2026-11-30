@@ -562,10 +562,11 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
 
         root = Path(__file__).resolve().parents[1]
         c1 = load_config(root / "configs" / "stage1_airline.yaml")
+        c1_v5 = load_config(root / "configs" / "stage1_airline_v5_warmstart.yaml")
         c1_warm = load_config(root / "configs" / "stage1_airline_v4_warmstart.yaml")
         c1_v3 = load_config(root / "configs" / "stage1_airline_v3_frozen.yaml")
         c2 = load_config(root / "configs" / "stage2_telecom_replay.yaml")
-        # From-scratch v4 config
+        # From-scratch v5 config
         self.assertEqual(c1.model.lora_r, 32)
         self.assertEqual(c1.model.lora_alpha, 64)
         self.assertEqual(c1.model.max_think_tokens_per_turn, 1280)
@@ -574,20 +575,23 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertEqual(c1.user_sim.train_model, "gemini-3.8-flash")
         self.assertEqual(c1.critic.max_output_tokens, 4096)
         self.assertEqual(c1.loss.opsd_weight, 0.0)
-        self.assertEqual(c1.loss.grpo_weight, 2.5)
-        self.assertEqual(c1.loss.positive_sft_weight, 0.12)
+        self.assertEqual(c1.loss.grpo_weight, 2.0)
+        self.assertAlmostEqual(c1.loss.positive_sft_weight, 0.05)
         self.assertEqual(c1.loss.correction_sft_weight, 0.0)
         self.assertAlmostEqual(c1.loss.correction_think_weight, 0.0)
         self.assertTrue(c1.loss.hint_distill_enabled)
         self.assertEqual(c1.loss.hint_rollouts_per_task, 4)
-        self.assertAlmostEqual(c1.loss.hint_sft_weight, 0.45)
-        self.assertEqual(c1.loss.kl_ref_weight, 0.01)
-        self.assertAlmostEqual(c1.optim.lr, 5.0e-5)
-        self.assertAlmostEqual(c1.optim.min_lr_ratio, 0.25)
+        self.assertAlmostEqual(c1.loss.hint_sft_weight, 0.25)
+        self.assertAlmostEqual(c1.loss.kl_ref_weight, 0.025)
+        self.assertAlmostEqual(c1.loss.kl_target, 0.065)
+        self.assertTrue(c1.loss.sft_first_epoch_only)
+        self.assertAlmostEqual(c1.optim.lr, 3.0e-5)
+        self.assertAlmostEqual(c1.optim.min_lr_ratio, 0.20)
         self.assertFalse(c1.optim.use_8bit_adam)
         self.assertEqual(c1.optim.total_steps, 60)
-        self.assertEqual(c1.optim.ppo_epochs, 3)
+        self.assertEqual(c1.optim.ppo_epochs, 2)
         self.assertAlmostEqual(c1.data.official_task_ratio, 0.30)
+        self.assertEqual(c1.data.min_nonmut_per_batch, 2)
         self.assertIsNone(c1.checkpoint.init_adapter_path)
         self.assertEqual(c1.data.dev_probe_num_tasks, 8)
         self.assertEqual(c1.data.dev_probe_synth_tasks, 8)
@@ -596,7 +600,17 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertTrue(c1.data.adaptive_task_sampling)
         self.assertTrue(c1.loss.normalize_by_active_tokens)
         self.assertTrue(c1.loss.skip_all_pass_groups)
-        # Warm-start v4 config (+50 steps from v3 airline_frozen)
+        # Warm-start v5 config (+35 steps from v4 airline_frozen)
+        self.assertEqual(c1_v5.optim.total_steps, 35)
+        self.assertEqual(c1_v5.optim.ppo_epochs, 2)
+        self.assertAlmostEqual(c1_v5.optim.lr, 2.5e-5)
+        self.assertAlmostEqual(c1_v5.loss.kl_ref_weight, 0.025)
+        self.assertAlmostEqual(c1_v5.loss.kl_target, 0.065)
+        self.assertTrue(c1_v5.loss.sft_first_epoch_only)
+        self.assertEqual(c1_v5.data.min_nonmut_per_batch, 2)
+        self.assertIn("stage1_airline_v4/airline_frozen", str(c1_v5.checkpoint.init_adapter_path))
+        self.assertEqual(c1_v5.checkpoint.seed, 202)
+        # Preserved v4 warm-start config
         self.assertEqual(c1_warm.optim.total_steps, 50)
         self.assertEqual(c1_warm.optim.ppo_epochs, 3)
         self.assertAlmostEqual(c1_warm.optim.min_lr_ratio, 0.25)
@@ -1344,6 +1358,88 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
             self.assertEqual(len(hwins), 1)  # max_hint_wins_per_task=1
             self.assertEqual(hstats["zero_fail_tasks"], 1.0)
             self.assertEqual(hstats["hint_solved_tasks"], 1.0)
+
+    def test_adaptive_kl_controller(self) -> None:
+        from tau2_opd.trainer import update_adaptive_kl_weight
+
+        # Disabled when kl_target <= 0
+        self.assertEqual(update_adaptive_kl_weight(0.025, 0.20, 0.0), 0.025)
+        # Deadband: 0.70*0.065=0.0455 .. 1.25*0.065=0.08125 -> unchanged
+        self.assertEqual(update_adaptive_kl_weight(0.025, 0.060, 0.065), 0.025)
+        # Above upper band -> brakes drift up to max_weight
+        up = update_adaptive_kl_weight(0.025, 0.090, 0.065, min_weight=0.01, max_weight=0.10)
+        self.assertGreater(up, 0.025)
+        self.assertLessEqual(up, 0.10)
+        self.assertEqual(update_adaptive_kl_weight(0.095, 0.12, 0.065, max_weight=0.10), 0.10)
+        # Below lower band -> relaxes down to min_weight
+        dn = update_adaptive_kl_weight(0.025, 0.030, 0.065, min_weight=0.01, max_weight=0.10)
+        self.assertLess(dn, 0.025)
+        self.assertGreaterEqual(dn, 0.01)
+        self.assertEqual(update_adaptive_kl_weight(0.011, 0.01, 0.065, min_weight=0.01), 0.01)
+
+    def test_min_nonmut_per_batch_guarantee(self) -> None:
+        from tau2_opd.config import DataConfig, RolloutConfig, TrainConfig
+        from tau2_opd.trainer import SingleGPUContinualTrainer, task_has_mutating_action
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tasks = []
+            # 12 mutating tasks + 4 non-mutating tasks (both official and synth)
+            for i in range(6):
+                tasks.append(
+                    {
+                        "id": str(i),
+                        "evaluation_criteria": {
+                            "actions": [{"name": "cancel_reservation", "arguments": {}}]
+                        },
+                    }
+                )
+            for i in range(6, 12):
+                tasks.append(
+                    {
+                        "id": f"synth_airline_{i:04d}",
+                        "evaluation_criteria": {
+                            "actions": [{"name": "update_reservation_flights", "arguments": {}}]
+                        },
+                    }
+                )
+            for i in range(12, 16):
+                tasks.append(
+                    {
+                        "id": f"synth_airline_{i:04d}",
+                        "evaluation_criteria": {"actions": []},
+                    }
+                )
+            t_path = td_p / "train.json"
+            h_path = td_p / "holdout.json"
+            t_path.write_text(json.dumps(tasks), encoding="utf-8")
+            h_path.write_text(json.dumps({"airline": {"test_task_ids": ["999"]}}), encoding="utf-8")
+
+            cfg = TrainConfig(
+                domain="airline",
+                rollout=RolloutConfig(tasks_per_step=8, group_size=2),
+                data=DataConfig(
+                    train_tasks_path=str(t_path),
+                    holdout_ids_path=str(h_path),
+                    official_task_ratio=0.30,
+                    dev_probe_num_tasks=0,
+                    dev_probe_synth_tasks=0,
+                    min_nonmut_per_batch=2,
+                ),
+            )
+            cfg.checkpoint.output_dir = str(td_p / "out")
+            trainer = SingleGPUContinualTrainer(cfg)
+            # Even if all non-mutating tasks are heavily downweighted as mastered, min_nonmut_per_batch=2 holds!
+            for t in tasks:
+                if not task_has_mutating_action(t):
+                    trainer.task_stats[str(t["id"])] = (8, 8)
+            for _ in range(10):
+                batch = trainer._sample_domain_batch()
+                self.assertEqual(len(batch), 8)
+                ids = [str(t["id"]) for t in batch]
+                self.assertEqual(len(ids), len(set(ids)))  # No duplicates
+                n_nonmut = sum(1 for t in batch if not task_has_mutating_action(t))
+                self.assertGreaterEqual(n_nonmut, 2)
 
 
 if __name__ == "__main__":
