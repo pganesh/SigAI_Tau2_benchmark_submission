@@ -9,6 +9,7 @@ bitsandbytes>=0.45.0
 vllm>=0.8.0
 torchao>=0.16.0
 liger-kernel>=0.5.0
+flash-linear-attention>=0.4.2
 tqdm>=4.66.0
 pytest>=8.0.0
 # tau2-bench installed directly from Sierra Research repo:
