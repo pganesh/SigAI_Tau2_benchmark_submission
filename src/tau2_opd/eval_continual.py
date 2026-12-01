@@ -96,8 +96,9 @@ async def evaluate_checkpoint_on_domain(
     eval_mode: bool = False,
     label: str = "",
     transcripts_path: Optional[str | Path] = None,
+    eval_all_official: bool = False,
 ) -> DomainMetrics:
-    """Evaluate one checkpoint on the untouched official test split (batched + live logs)."""
+    """Evaluate one checkpoint on official holdout test split (or all official tasks when eval_all_official=True)."""
     import time
     from .data_gen import ensure_tau2_data_dir, silence_tau2_logs
 
@@ -105,13 +106,16 @@ async def evaluate_checkpoint_on_domain(
     ensure_tau2_data_dir()
     from tau2.registry import registry  # type: ignore
 
-    holdout = json.loads(Path(holdout_ids_path).read_text(encoding="utf-8"))
-    test_ids = set(holdout[domain]["test_task_ids"])
     all_official = [
         t.model_dump() if hasattr(t, "model_dump") else dict(t)
         for t in registry.get_tasks_loader(domain)()
     ]
-    test_tasks = [t for t in all_official if str(t.get("id")) in test_ids]
+    if eval_all_official:
+        test_tasks = all_official
+    else:
+        holdout = json.loads(Path(holdout_ids_path).read_text(encoding="utf-8"))
+        test_ids = set(holdout[domain]["test_task_ids"])
+        test_tasks = [t for t in all_official if str(t.get("id")) in test_ids]
 
     vllm_mgr.set_lora_adapter(adapter_path)
     runner = Tau2DomainRunner(domain=domain, user_sim_cfg=user_sim_cfg, eval_mode=eval_mode)

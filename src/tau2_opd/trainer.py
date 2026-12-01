@@ -37,15 +37,17 @@ from .critic import CritiqueResult, FrontierCritic, preflight_gemini_check
 from .data_gen import assert_no_holdout_leakage, load_tasks_json
 from .env_wrapper import EpisodeResult, Tau2DomainRunner
 from .losses import (
+    assert_no_vision_trainable_params,
     compute_chunked_token_logprobs,
     compute_dapo_clipped_loss,
     compute_dr_grpo_group_advantages,
     compute_hybrid_token_advantages,
     compute_replay_reverse_kl_loss,
+    compute_shaped_episode_reward,
+    load_text_model_and_tokenizer,
     should_skip_group_for_all_pass,
 )
 from .masking import (
-    build_corrected_turn_trajectory,
     build_masked_trajectory,
     build_privileged_teacher_pair,
 )
@@ -99,24 +101,26 @@ def task_has_mutating_action(task: Dict[str, Any]) -> bool:
     return any(str(a.get("name", "")) in _MUTATING_TOOLS for a in actions)
 
 
-def select_stratified_official_dev(
-    official_all: Sequence[Dict[str, Any]],
+def select_stratified_dev(
+    tasks_all: Sequence[Dict[str, Any]],
     n_dev: int,
     seed: int = 12345,
+    target_nonmut_ratio: float = 0.50,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Deterministically select a 50/50 mutation/non-mutation stratified official dev split."""
-    if n_dev <= 0 or len(official_all) <= 8:
-        return [], list(official_all)
-    n_dev = min(n_dev, len(official_all) - 8)
+    """Deterministically select a mutation/non-mutation stratified dev split."""
+    if n_dev <= 0 or len(tasks_all) <= 8:
+        return [], list(tasks_all)
+    n_dev = min(n_dev, len(tasks_all) - 8)
     dev_rng = random.Random(seed)
-    mut_idx = [i for i, t in enumerate(official_all) if task_has_mutating_action(t)]
-    non_idx = [i for i, t in enumerate(official_all) if not task_has_mutating_action(t)]
+    mut_idx = [i for i, t in enumerate(tasks_all) if task_has_mutating_action(t)]
+    non_idx = [i for i, t in enumerate(tasks_all) if not task_has_mutating_action(t)]
 
     # Keep at least 4 tasks of each bucket in train whenever available
     max_mut_dev = max(0, len(mut_idx) - 4) if len(mut_idx) > 4 else len(mut_idx) // 2
     max_non_dev = max(0, len(non_idx) - 4) if len(non_idx) > 4 else len(non_idx) // 2
-    target_mut = min(n_dev // 2, max_mut_dev)
-    target_non = min(n_dev - target_mut, max_non_dev)
+    want_non = round(n_dev * max(0.0, min(1.0, float(target_nonmut_ratio))))
+    target_non = min(want_non, max_non_dev)
+    target_mut = min(n_dev - target_non, max_mut_dev)
     if target_mut + target_non < n_dev:
         rem = n_dev - (target_mut + target_non)
         extra_mut = min(rem, max(0, max_mut_dev - target_mut))
@@ -128,12 +132,23 @@ def select_stratified_official_dev(
     chosen_non = set(dev_rng.sample(non_idx, k=target_non)) if target_non > 0 else set()
     dev_indices = chosen_mut | chosen_non
     if len(dev_indices) < n_dev:
-        leftover = [i for i in range(len(official_all)) if i not in dev_indices]
+        leftover = [i for i in range(len(tasks_all)) if i not in dev_indices]
         dev_indices |= set(dev_rng.sample(leftover, k=min(n_dev - len(dev_indices), len(leftover))))
 
-    dev_tasks = [official_all[i] for i in sorted(dev_indices)]
-    train_tasks = [official_all[i] for i in range(len(official_all)) if i not in dev_indices]
+    dev_tasks = [tasks_all[i] for i in sorted(dev_indices)]
+    train_tasks = [tasks_all[i] for i in range(len(tasks_all)) if i not in dev_indices]
     return dev_tasks, train_tasks
+
+
+def select_stratified_official_dev(
+    official_all: Sequence[Dict[str, Any]],
+    n_dev: int,
+    seed: int = 12345,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Deterministically select a 50/50 mutation/non-mutation stratified official dev split."""
+    return select_stratified_dev(
+        official_all, n_dev=n_dev, seed=seed, target_nonmut_ratio=0.50
+    )
 
 
 def is_hint_win_grounded(ep: EpisodeResult) -> bool:
@@ -295,17 +310,13 @@ class SingleGPUContinualTrainer:
 
         synthetic_sorted = sorted(synthetic_all, key=lambda t: str(t.get("id", "")))
         n_dev_synth_req = max(0, int(cfg.data.dev_probe_synth_tasks))
-        if n_dev_synth_req > 0 and len(synthetic_sorted) > n_dev_synth_req + 8:
-            s_rng = random.Random(12345)
-            s_dev_idx = set(s_rng.sample(range(len(synthetic_sorted)), k=n_dev_synth_req))
-            self.dev_tasks.extend(synthetic_sorted[i] for i in sorted(s_dev_idx))
-            self.synthetic_tasks = [
-                synthetic_sorted[i]
-                for i in range(len(synthetic_sorted))
-                if i not in s_dev_idx
-            ]
-        else:
-            self.synthetic_tasks = list(synthetic_sorted)
+        synth_dev, self.synthetic_tasks = select_stratified_dev(
+            synthetic_sorted,
+            n_dev=n_dev_synth_req,
+            seed=12345,
+            target_nonmut_ratio=0.375,
+        )
+        self.dev_tasks.extend(synth_dev)
 
         dev_id_set = {str(t.get("id", "")) for t in self.dev_tasks}
         self.train_tasks = [
@@ -360,23 +371,19 @@ class SingleGPUContinualTrainer:
     def _setup_model_and_optimizer(self) -> None:
         import torch
         from peft import LoraConfig, PeftModel, get_peft_model  # type: ignore
-        from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.cfg.model.base_model_id, trust_remote_code=True
-        )
         dtype = getattr(torch, self.cfg.model.dtype)
-        base = AutoModelForCausalLM.from_pretrained(
+        base, self.tokenizer = load_text_model_and_tokenizer(
             self.cfg.model.base_model_id,
-            torch_dtype=dtype,
+            dtype=dtype,
             attn_implementation="sdpa",
             device_map={"": 0},
-            trust_remote_code=True,
         )
         base.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False}
         )
-        base.config.use_cache = False
+        if hasattr(base, "enable_input_require_grads"):
+            base.enable_input_require_grads()
 
         # Check for Drive auto-resume checkpoint first, then init_adapter_path (warm-start / Stage 2)
         resume_adapter = self._find_latest_resume_adapter()
@@ -416,6 +423,7 @@ class SingleGPUContinualTrainer:
             )
 
         self.model.set_adapter("student")
+        assert_no_vision_trainable_params(self.model)
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
 
         if self.cfg.optim.use_8bit_adam:
@@ -585,9 +593,7 @@ class SingleGPUContinualTrainer:
 
         # Phase A1 + streaming Phase B + Phase A2 when in pure Hint-Distill mode (overlaps
         # critic + hint rollouts with remaining A1 tasks to eliminate idle-GPU & double-tail barriers!)
-        need_all_failures = (
-            self.cfg.loss.opsd_weight > 0.0 or self.cfg.loss.correction_sft_weight > 0.0
-        )
+        need_all_failures = self.cfg.loss.opsd_weight > 0.0
         hint_enabled = bool(
             self.cfg.loss.hint_distill_enabled
             and self.cfg.loss.hint_sft_weight > 0.0
@@ -711,7 +717,7 @@ class SingleGPUContinualTrainer:
                 w_eps.sort(key=lambda e: (e.num_assistant_turns, len(e.turns)))
                 hint_wins.extend(w_eps[:cap])
         else:
-            # Batch path (used when opsd_weight > 0 or correction_sft_weight > 0)
+            # Batch path (used when opsd_weight > 0)
             group_coros = []
             for task in batch_tasks:
                 for _ in range(g):
@@ -1081,13 +1087,27 @@ class SingleGPUContinualTrainer:
         device = torch.device("cuda:0")
 
         active_items: List[Tuple[Any, ...]] = []
+        shaped_penalty_count = 0
         for g_idx, group in enumerate(domain_groups):
-            rewards = [ep.reward for ep in group]
+            raw_rewards = [ep.reward for ep in group]
             if should_skip_group_for_all_pass(
-                rewards, self.cfg.loss.skip_all_pass_groups
+                raw_rewards, self.cfg.loss.skip_all_pass_groups
             ):
                 continue
-            grpo_advs = compute_dr_grpo_group_advantages(rewards)
+            shaped_rewards: List[float] = []
+            for ep in group:
+                s_rew, pens = compute_shaped_episode_reward(
+                    ep,
+                    enabled=self.cfg.loss.shaping_enabled,
+                    penalty_dropped_rt_legs=self.cfg.loss.penalty_dropped_rt_legs,
+                    penalty_spurious_mutation=self.cfg.loss.penalty_spurious_mutation,
+                    penalty_runaway_think=self.cfg.loss.penalty_runaway_think,
+                    penalty_placeholder_args=self.cfg.loss.penalty_placeholder_args,
+                )
+                shaped_rewards.append(s_rew)
+                if pens:
+                    shaped_penalty_count += 1
+            grpo_advs = compute_dr_grpo_group_advantages(shaped_rewards)
             for r_idx, ep in enumerate(group):
                 student_traj = build_masked_trajectory(
                     ep.turns, self.tokenizer, max_seq_len=self.cfg.model.max_seq_len
@@ -1100,7 +1120,6 @@ class SingleGPUContinualTrainer:
         # --- Phase C: Compute teacher & reference logprobs with no_grad ---
         scored_domain: List[Dict[str, Any]] = []
         scored_hint_wins: List[Dict[str, Any]] = []
-        correction_trajs: List[Any] = []
         with torch.no_grad():
             for ep, student_traj, grpo_adv, critique in active_items:
                 teacher_lps_aligned: Optional[List[float]] = None
@@ -1108,22 +1127,6 @@ class SingleGPUContinualTrainer:
 
                 if ep.reward <= 0.5 and critique is not None:
                     first_err_turn = critique.first_error_turn
-                    if (
-                        self.cfg.loss.correction_sft_weight > 0.0
-                        and critique.corrected_turn
-                        and first_err_turn >= 0
-                    ):
-                        corr_traj = build_corrected_turn_trajectory(
-                            turns=ep.turns,
-                            first_error_turn=first_err_turn,
-                            corrected_turn_text=critique.corrected_turn,
-                            tokenizer=self.tokenizer,
-                            max_seq_len=self.cfg.model.max_seq_len,
-                            think_token_weight=self.cfg.loss.correction_think_weight,
-                        )
-                        if corr_traj is not None:
-                            correction_trajs.append(corr_traj)
-
                     if self.cfg.loss.opsd_weight > 0.0:
                         guidance = critique.to_privileged_guidance(ep.expected_actions)
                         aligned = build_privileged_teacher_pair(
@@ -1253,7 +1256,6 @@ class SingleGPUContinualTrainer:
         ppo_epochs = max(1, int(self.cfg.optim.ppo_epochs))
         domain_loss_sum = 0.0
         hint_loss_sum = 0.0
-        corr_loss_sum = 0.0
         kl_ref_sum = 0.0
         replay_kl_sum = 0.0
         clip_frac_sum = 0.0
@@ -1267,7 +1269,6 @@ class SingleGPUContinualTrainer:
         )
         n_domain_updates = max(1, len(scored_domain))
         n_hint_updates = max(1, len(scored_hint_wins))
-        n_corr_updates = max(1, len(correction_trajs))
         n_replay_updates = max(1, len(scored_replay))
 
         did_step = False
@@ -1276,7 +1277,6 @@ class SingleGPUContinualTrainer:
             self.optimizer.zero_grad(set_to_none=True)
             epoch_domain_loss = 0.0
             epoch_hint_loss = 0.0
-            epoch_corr_loss = 0.0
             epoch_kl_ref = 0.0
             epoch_clip = 0.0
             epoch_replay_kl = 0.0
@@ -1360,35 +1360,6 @@ class SingleGPUContinualTrainer:
                     epoch_had_grad = True
                     epoch_hint_loss += float(h_nll.detach().item())
 
-            # Legacy single-turn correction NLL (disabled by default: correction_sft_weight=0.0)
-            if (
-                run_sft_this_epoch
-                and correction_trajs
-                and self.cfg.loss.correction_sft_weight > 0.0
-            ):
-                for c_traj in correction_trajs:
-                    c_ids = torch.tensor([c_traj.input_ids], dtype=torch.long, device=device)
-                    c_w = torch.tensor(
-                        c_traj.token_weights
-                        if c_traj.token_weights is not None
-                        else c_traj.assistant_mask,
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                    student_lps = compute_chunked_token_logprobs(
-                        self.model,
-                        c_ids,
-                        chunk_size=self.cfg.loss.chunk_size,
-                        requires_grad=True,
-                        active_mask=c_w,
-                    )
-                    c_nll = -(student_lps * c_w).sum() / c_w.sum().clamp(min=1.0)
-                    (
-                        self.cfg.loss.correction_sft_weight * c_nll / n_corr_updates
-                    ).backward()
-                    epoch_had_grad = True
-                    epoch_corr_loss += float(c_nll.detach().item())
-
             if self.cfg.replay.enabled and scored_replay:
                 for ritem in scored_replay:
                     r_traj = ritem["traj"]
@@ -1428,7 +1399,6 @@ class SingleGPUContinualTrainer:
             domain_loss_sum = epoch_domain_loss
             if run_sft_this_epoch:
                 hint_loss_sum = epoch_hint_loss
-                corr_loss_sum = epoch_corr_loss
             kl_ref_sum = epoch_kl_ref
             clip_frac_sum = epoch_clip
             replay_kl_sum = epoch_replay_kl
@@ -1481,8 +1451,7 @@ class SingleGPUContinualTrainer:
             "zero_fail_tasks": float(hs.get("zero_fail_tasks", 0.0)),
             "hint_solved_tasks": float(hs.get("hint_solved_tasks", 0.0)),
             "hint_kept_wins": float(len(scored_hint_wins)),
-            "corr_loss": corr_loss_sum / n_corr_updates if correction_trajs else 0.0,
-            "num_corrections": float(len(correction_trajs)),
+            "shaped_penalties": float(shaped_penalty_count),
             "kl_ref": mean_kl_ref,
             "kl_ref_weight": float(self.current_kl_weight),
             "replay_kl": replay_kl_sum / n_replay_updates if scored_replay else 0.0,
@@ -1558,9 +1527,9 @@ class SingleGPUContinualTrainer:
         if attempts == 0:
             return 1.0
         rate = passes / attempts
-        if rate >= 0.875:
-            return 0.20  # Mastered (>=7/8 or 4/4) -> keep low weight to avoid zero-gradient waste
-        return 1.50  # Active learning band (0%..75%)
+        if rate >= 0.999:
+            return 0.20  # Mastered (100% pass, e.g. 4/4 or 8/8) -> downweight to avoid zero-gradient waste
+        return 1.50  # Active learning band (0%..87.5%, e.g. 0/8..7/8)
 
     def _weighted_sample(self, pool: Sequence[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
         k = min(k, len(pool))
@@ -1730,6 +1699,7 @@ class SingleGPUContinualTrainer:
                 f"frc_thk={metrics['forced_close_think_rate']:.2f} "
                 f"hint_solve={int(metrics['hint_solved_tasks'])}/{int(metrics['zero_fail_tasks'])} "
                 f"hint_loss={metrics['hint_loss']:.3f} "
+                f"sh_pen={int(metrics.get('shaped_penalties', 0))} "
                 f"kl_ref={metrics['kl_ref']:.4f} "
                 f"kl_w={metrics.get('kl_ref_weight', self.current_kl_weight):.4f} "
                 f"clip={metrics['clip_fraction']:.3f} "

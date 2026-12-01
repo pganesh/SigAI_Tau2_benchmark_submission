@@ -11,6 +11,7 @@ Design invariant (critical for white-box OPSD):
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
@@ -281,125 +282,118 @@ def build_privileged_teacher_pair(
     )
 
 
-def build_corrected_turn_trajectory(
-    turns: Sequence[ChatTurn],
-    first_error_turn: int,
-    corrected_turn_text: str,
-    tokenizer: TokenizerLike,
-    max_seq_len: int = 16384,
-    think_token_weight: float = 0.15,
-) -> Optional[MaskedTrajectory]:
-    """Build an on-policy correction sequence: student prefix before `first_error_turn`
-    (all mask=0) followed by the frontier teacher's `corrected_turn_text`.
+_BOLD_THINK_HEADER_RE = re.compile(r"(?m)^[ \t]*\*\*[^*\n]{2,160}\*\*[ \t]*\r?\n+")
 
-    `think_token_weight` (default 0.15) applies a gentle weight to `<think>...</think>`
-    tokens inside `corrected_turn` while keeping full weight (1.0) on the post-`</think>`
-    `<tool_call>` or policy-compliant reply — allowing Qwen3-14B's `<think>` to absorb
-    missing policy rules without collapsing its native reasoning style.
+
+def strip_decorative_think_headers(content: str) -> str:
+    """Strip Gemini/Neon decorative markdown headers (`**Heading**`) inside `<think>...</think>` only.
+
+    Leaves post-`</think>` tool calls and customer-facing replies completely untouched.
     """
-    cleaned_fix = (corrected_turn_text or "").strip()
-    if first_error_turn < 0 or not cleaned_fix or not turns or turns[0].role != "system":
+    open_tag = "<think>"
+    close_tag = "</think>"
+    if open_tag not in content or close_tag not in content:
+        return content
+    start_idx = content.index(open_tag) + len(open_tag)
+    end_idx = content.index(close_tag, start_idx)
+    think_body = content[start_idx:end_idx]
+    cleaned = _BOLD_THINK_HEADER_RE.sub("", think_body).strip()
+    return f"{content[:start_idx]}\n{cleaned}\n{content[end_idx:]}"
+
+
+def build_sft_trajectory(
+    turns: Sequence[ChatTurn],
+    tokenizer: TokenizerLike,
+    max_seq_len: int = 24576,
+    think_token_weight: float = 0.45,
+    strip_think_headers: bool = True,
+) -> Optional[MaskedTrajectory]:
+    """Build a multi-turn cold-start SFT trajectory with soft `<think>` token weighting.
+
+    - System, user, tool, and `<|im_start|>assistant\\n` headers receive weight=0.0 (mask=0).
+    - Inside each assistant turn: `<think>...</think>\\n` receives `think_token_weight`
+      (e.g. 0.45), while post-`</think>` `<tool_call>` / reply + `<|im_end|>\\n` receives 1.0.
+    """
+    if not turns or turns[0].role != "system":
         return None
 
-    prefix_turns: List[ChatTurn] = []
-    assistant_counter = 0
-    found_error_turn = False
-    for turn in turns:
-        if turn.role in {"user_tool", "user_tool_result"}:
-            continue
-        if turn.role in ASSISTANT_ROLES:
-            a_idx = (
-                turn.assistant_turn_idx
-                if turn.assistant_turn_idx is not None
-                else assistant_counter
-            )
-            assistant_counter += 1
-            if a_idx == first_error_turn:
-                found_error_turn = True
-                break
-        prefix_turns.append(turn)
-
-    if not found_error_turn:
-        return None
-
-    # Tokenize the prefix with mask=0 / weight=0.0 everywhere (including earlier assistant turns)
+    tw = max(0.0, float(think_token_weight))
     input_ids: List[int] = []
     assistant_mask: List[int] = []
     token_weights: List[float] = []
     turn_indices: List[int] = []
     old_logprobs: List[float] = []
     system_token_len = 0
+    assistant_counter = 0
 
-    for idx, turn in enumerate(prefix_turns):
-        header, body, footer = format_qwen3_turn(turn)
+    for idx, turn in enumerate(turns):
+        if turn.role in {"user_tool", "user_tool_result"}:
+            continue
+        is_assistant = turn.role in ASSISTANT_ROLES
+        rendered_turn = turn
+        if is_assistant and strip_think_headers:
+            rendered_turn = ChatTurn(
+                role=turn.role,
+                content=strip_decorative_think_headers(turn.content),
+                assistant_turn_idx=turn.assistant_turn_idx,
+            )
+
+        header, body, footer = format_qwen3_turn(rendered_turn)
         header_ids = tokenizer.encode(header, add_special_tokens=False)
-        if turn.role in ASSISTANT_ROLES and turn.rollout_token_ids is not None:
-            turn_ids = header_ids + list(turn.rollout_token_ids)
-            nl_ids = tokenizer.encode("\n", add_special_tokens=False)
-            if nl_ids and (
-                len(turn.rollout_token_ids) < len(nl_ids)
-                or list(turn.rollout_token_ids[-len(nl_ids) :]) != nl_ids
-            ):
-                turn_ids.extend(nl_ids)
+
+        if not is_assistant:
+            full_ids = header_ids + tokenizer.encode(body + footer, add_special_tokens=False)
+            input_ids.extend(full_ids)
+            assistant_mask.extend([0] * len(full_ids))
+            token_weights.extend([0.0] * len(full_ids))
+            turn_indices.extend([-1] * len(full_ids))
+            old_logprobs.extend([0.0] * len(full_ids))
+            if idx == 0:
+                system_token_len = len(full_ids)
+            continue
+
+        a_idx = (
+            turn.assistant_turn_idx
+            if turn.assistant_turn_idx is not None
+            else assistant_counter
+        )
+        assistant_counter += 1
+
+        # Header is prompt-forced (mask = 0, weight = 0.0)
+        input_ids.extend(header_ids)
+        assistant_mask.extend([0] * len(header_ids))
+        token_weights.extend([0.0] * len(header_ids))
+        turn_indices.extend([-1] * len(header_ids))
+        old_logprobs.extend([0.0] * len(header_ids))
+
+        close_tag = "</think>"
+        if close_tag in body:
+            split_at = body.index(close_tag) + len(close_tag)
+            while split_at < len(body) and body[split_at] in ("\n", "\r"):
+                split_at += 1
+            think_part = body[:split_at]
+            action_part = body[split_at:]
+            think_ids = tokenizer.encode(think_part, add_special_tokens=False)
+            action_ids = tokenizer.encode(action_part + footer, add_special_tokens=False)
         else:
-            turn_ids = header_ids + tokenizer.encode(body + footer, add_special_tokens=False)
-        input_ids.extend(turn_ids)
-        assistant_mask.extend([0] * len(turn_ids))
-        token_weights.extend([0.0] * len(turn_ids))
-        turn_indices.extend([-1] * len(turn_ids))
-        old_logprobs.extend([0.0] * len(turn_ids))
-        if idx == 0:
-            system_token_len = len(turn_ids)
+            think_ids = []
+            action_ids = tokenizer.encode(body + footer, add_special_tokens=False)
 
-    # Append the frontier teacher's corrected turn:
-    # Gentle `think_token_weight` on `<think>...</think>` and full 1.0 on post-`</think>` action/reply.
-    corr_turn = ChatTurn(
-        role="assistant",
-        content=cleaned_fix,
-        assistant_turn_idx=first_error_turn,
-    )
-    c_header, c_body, c_footer = format_qwen3_turn(corr_turn)
-    c_header_ids = tokenizer.encode(c_header, add_special_tokens=False)
+        if think_ids:
+            t_mask = 1 if tw > 0.0 else 0
+            t_turn = a_idx if tw > 0.0 else -1
+            input_ids.extend(think_ids)
+            assistant_mask.extend([t_mask] * len(think_ids))
+            token_weights.extend([tw] * len(think_ids))
+            turn_indices.extend([t_turn] * len(think_ids))
+            old_logprobs.extend([0.0] * len(think_ids))
 
-    close_tag = "</think>"
-    if close_tag in c_body:
-        split_at = c_body.index(close_tag) + len(close_tag)
-        while split_at < len(c_body) and c_body[split_at] in ("\n", "\r"):
-            split_at += 1
-        think_prefix = c_body[:split_at]
-        action_body = c_body[split_at:]
-        if not action_body.strip():
-            return None
-        c_think_ids = tokenizer.encode(think_prefix, add_special_tokens=False)
-        c_action_ids = tokenizer.encode(action_body + c_footer, add_special_tokens=False)
-    else:
-        c_think_ids = []
-        c_action_ids = tokenizer.encode(c_body + c_footer, add_special_tokens=False)
-
-    # Header is always mask=0
-    input_ids.extend(c_header_ids)
-    assistant_mask.extend([0] * len(c_header_ids))
-    token_weights.extend([0.0] * len(c_header_ids))
-    turn_indices.extend([-1] * len(c_header_ids))
-    old_logprobs.extend([0.0] * len(c_header_ids))
-
-    # Optional soft weight on `<think>...</think>` inside corrected_turn
-    tw = max(0.0, float(think_token_weight))
-    if c_think_ids:
-        t_mask_val = 1 if tw > 0.0 else 0
-        t_turn_val = first_error_turn if tw > 0.0 else -1
-        input_ids.extend(c_think_ids)
-        assistant_mask.extend([t_mask_val] * len(c_think_ids))
-        token_weights.extend([tw] * len(c_think_ids))
-        turn_indices.extend([t_turn_val] * len(c_think_ids))
-        old_logprobs.extend([0.0] * len(c_think_ids))
-
-    # Full 1.0 weight on post-`</think>` tool call / policy reply + footer
-    input_ids.extend(c_action_ids)
-    assistant_mask.extend([1] * len(c_action_ids))
-    token_weights.extend([1.0] * len(c_action_ids))
-    turn_indices.extend([first_error_turn] * len(c_action_ids))
-    old_logprobs.extend([0.0] * len(c_action_ids))
+        if action_ids:
+            input_ids.extend(action_ids)
+            assistant_mask.extend([1] * len(action_ids))
+            token_weights.extend([1.0] * len(action_ids))
+            turn_indices.extend([a_idx] * len(action_ids))
+            old_logprobs.extend([0.0] * len(action_ids))
 
     if len(input_ids) > max_seq_len:
         input_ids = input_ids[:max_seq_len]

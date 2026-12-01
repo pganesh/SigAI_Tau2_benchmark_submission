@@ -8,8 +8,162 @@ provide memory-safe chunked logprobs for 12k-token Qwen3-14B sequences on 1x 80G
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+_SHAPING_MUTATING_TOOLS = {
+    "book_reservation",
+    "cancel_reservation",
+    "update_reservation_flights",
+    "update_reservation_passengers",
+    "update_reservation_baggages",
+    "send_certificate",
+    "refuel_data",
+    "resume_line",
+    "suspend_line",
+    "enable_roaming",
+    "disable_roaming",
+    "send_payment_request",
+}
+
+_PLACEHOLDER_EXACT = {
+    "user_id",
+    "reservation_id",
+    "payment_id",
+    "flight_number",
+    "unknown",
+    "placeholder",
+    "tbd",
+    "xxx",
+    "your_user_id",
+    "your_reservation_id",
+}
+_PLACEHOLDER_BRACKET_RE = re.compile(r"^(?:<[a-zA-Z0-9_ -]+>|\[[a-zA-Z0-9_ -]+\])$")
+
+
+def _contains_placeholder_value(obj: Any) -> bool:
+    if isinstance(obj, str):
+        s = obj.strip()
+        if not s:
+            return False
+        if s.lower() in _PLACEHOLDER_EXACT:
+            return True
+        return bool(_PLACEHOLDER_BRACKET_RE.match(s))
+    if isinstance(obj, dict):
+        return any(_contains_placeholder_value(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_placeholder_value(v) for v in obj)
+    return False
+
+
+def compute_shaped_episode_reward(
+    ep: Any,
+    enabled: bool = True,
+    penalty_dropped_rt_legs: float = 0.50,
+    penalty_spurious_mutation: float = 0.50,
+    penalty_runaway_think: float = 0.30,
+    penalty_placeholder_args: float = 0.20,
+) -> Tuple[float, List[str]]:
+    """Deterministic verifier-shaped reward for Dr.GRPO advantages ONLY.
+
+    Leaves raw `ep.reward` untouched for logging/pass@1/skip_all_pass_groups while
+    giving Dr.GRPO crisp negative separation on high-impact policy & format failures:
+      1. Dropped round-trip legs in `update_reservation_flights` (-0.50)
+      2. Spurious `send_certificate` OR mutating on a refusal/no-mutation task (-0.50)
+      3. Forced-close or missing `</think>` on any assistant turn (-0.30)
+      4. Placeholder tool arguments (e.g. `"user_id"`, `"<reservation_id>"`) (-0.20)
+    """
+    base_reward = float(ep.reward)
+    if not enabled:
+        return base_reward, []
+
+    penalties: List[str] = []
+    shaped = base_reward
+
+    expected_actions: List[Dict[str, Any]] = list(getattr(ep, "expected_actions", None) or [])
+    details: Dict[str, Any] = dict(getattr(ep, "eval_details", None) or {})
+    executed_actions: List[Dict[str, Any]] = list(details.get("executed_actions") or [])
+    if not executed_actions:
+        for t in getattr(ep, "turns", None) or []:
+            if getattr(t, "role", None) == "assistant" and getattr(t, "tool_calls", None):
+                executed_actions.extend(t.tool_calls)
+
+    # 1. Dropped round-trip legs on update_reservation_flights
+    if penalty_dropped_rt_legs > 0.0 and base_reward <= 0.5:
+        exp_rt_counts: Dict[str, int] = {}
+        for act in expected_actions:
+            if str(act.get("name", "")) == "update_reservation_flights":
+                args = act.get("arguments") or {}
+                rid = str(args.get("reservation_id", "")).strip()
+                fls = args.get("flights") or []
+                if rid and isinstance(fls, list) and len(fls) >= 2:
+                    exp_rt_counts[rid] = max(exp_rt_counts.get(rid, 0), len(fls))
+        saw_round_trip_tool_out = any(
+            getattr(t, "role", None) == "tool"
+            and "round_trip" in str(getattr(t, "content", ""))
+            for t in (getattr(ep, "turns", None) or [])
+        )
+        dropped_rt = False
+        for act in executed_actions:
+            if str(act.get("name", "")) != "update_reservation_flights":
+                continue
+            args = act.get("arguments") or {}
+            rid = str(args.get("reservation_id", "")).strip()
+            fls = args.get("flights") or []
+            if isinstance(fls, list):
+                if rid in exp_rt_counts and len(fls) < exp_rt_counts[rid]:
+                    dropped_rt = True
+                    break
+                if saw_round_trip_tool_out and len(fls) == 1:
+                    dropped_rt = True
+                    break
+        if dropped_rt:
+            shaped -= float(penalty_dropped_rt_legs)
+            penalties.append("dropped_roundtrip_legs")
+
+    # 2. Spurious send_certificate OR mutating on a refusal/non-mutating task
+    if penalty_spurious_mutation > 0.0 and base_reward <= 0.5:
+        exp_names = [str(a.get("name", "")) for a in expected_actions]
+        exec_names = [str(a.get("name", "")) for a in executed_actions]
+        spurious_cert = "send_certificate" in exec_names and "send_certificate" not in exp_names
+        exp_has_mut = any(n in _SHAPING_MUTATING_TOOLS for n in exp_names)
+        exec_has_mut = any(n in _SHAPING_MUTATING_TOOLS for n in exec_names)
+        illegal_mut_on_refusal = (not exp_has_mut) and exec_has_mut
+        if spurious_cert or illegal_mut_on_refusal:
+            shaped -= float(penalty_spurious_mutation)
+            penalties.append(
+                "spurious_send_certificate" if spurious_cert else "mutation_on_refusal"
+            )
+
+    # 3. Runaway thinking (forced_close_think or missing </think>) — applies to any episode
+    if penalty_runaway_think > 0.0:
+        has_runaway_think = False
+        for t in getattr(ep, "turns", None) or []:
+            if getattr(t, "role", None) != "assistant":
+                continue
+            content = str(getattr(t, "content", ""))
+            if bool(getattr(t, "forced_close_think", False)) or (
+                "<think>" in content and "</think>" not in content
+            ):
+                has_runaway_think = True
+                break
+        if has_runaway_think:
+            shaped -= float(penalty_runaway_think)
+            penalties.append("runaway_think")
+
+    # 4. Placeholder tool arguments
+    if penalty_placeholder_args > 0.0 and base_reward <= 0.5:
+        if any(
+            _contains_placeholder_value(act.get("arguments"))
+            for act in executed_actions
+            if isinstance(act, dict)
+        ):
+            shaped -= float(penalty_placeholder_args)
+            penalties.append("placeholder_args")
+
+    return shaped, penalties
 
 
 def compute_dr_grpo_group_advantages(rewards: Sequence[float]) -> List[float]:
@@ -202,23 +356,133 @@ def compute_chunked_token_logprobs(
         return zero_first
 
 
+_VISION_NAME_TOKENS = (
+    "visual",
+    "vision_tower",
+    "vision_model",
+    "multi_modal_projector",
+)
+
+
+def freeze_vision_modules(model: Any) -> int:
+    """Freeze any vision-encoder / multimodal-projector parameters so LoRA & grads stay text-only."""
+    frozen = 0
+    for name, param in model.named_parameters():
+        lname = name.lower()
+        if any(tok in lname for tok in _VISION_NAME_TOKENS):
+            param.requires_grad = False
+            frozen += 1
+    return frozen
+
+
+def assert_no_vision_trainable_params(model: Any) -> None:
+    """Guardrail: ensure zero trainable LoRA or base weights live inside vision modules."""
+    bad = [
+        name
+        for name, p in model.named_parameters()
+        if getattr(p, "requires_grad", False)
+        and any(tok in name.lower() for tok in _VISION_NAME_TOKENS)
+    ]
+    if bad:
+        raise RuntimeError(
+            f"Unexpected trainable vision parameters detected ({len(bad)}): {bad[:5]}"
+        )
+
+
+def load_text_model_and_tokenizer(
+    model_id: str,
+    dtype: Any,
+    attn_implementation: str = "sdpa",
+    device_map: Any = None,
+) -> Tuple[Any, Any]:
+    """Load a CausalLM (e.g. Qwen3-14B) or native VLM text backbone (e.g. Qwen/Qwen3.5-9B).
+
+    Automatically falls back from `AutoModelForCausalLM` to `AutoModelForImageTextToText`
+    (for `Qwen3_5ForConditionalGeneration`) and freezes any vision tower parameters.
+    """
+    import transformers  # type: ignore
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    load_kwargs: Dict[str, Any] = {
+        "torch_dtype": dtype,
+        "attn_implementation": attn_implementation,
+        "trust_remote_code": True,
+    }
+    if device_map is not None:
+        load_kwargs["device_map"] = device_map
+
+    model = None
+    last_exc: Optional[Exception] = None
+    candidate_classes = [AutoModelForCausalLM]
+    for cls_name in (
+        "AutoModelForImageTextToText",
+        "AutoModelForMultimodalLM",
+        "AutoModelForVision2Seq",
+    ):
+        cls = getattr(transformers, cls_name, None)
+        if cls is not None:
+            candidate_classes.append(cls)
+
+    for cls in candidate_classes:
+        try:
+            model = cls.from_pretrained(model_id, **load_kwargs)
+            break
+        except ValueError as exc:
+            last_exc = exc
+            continue
+
+    if model is None:
+        raise RuntimeError(
+            f"Failed to load model '{model_id}' with any AutoModel class: {last_exc}"
+        ) from last_exc
+
+    n_frozen = freeze_vision_modules(model)
+    if hasattr(model, "config"):
+        model.config.use_cache = False
+        text_cfg = getattr(model.config, "text_config", None)
+        if text_cfg is not None:
+            text_cfg.use_cache = False
+    print(
+        f"[model] Loaded {type(model).__name__} from '{model_id}' "
+        f"(vision params frozen={n_frozen})",
+        flush=True,
+    )
+    return model, tokenizer
+
+
 def _resolve_transformer_backbone(model: Any) -> Any:
-    """Unwrap PEFT + Qwen3ForCausalLM cleanly to reach the `.model` backbone."""
+    """Unwrap PEFT + Qwen3ForCausalLM or Qwen3_5ForConditionalGeneration cleanly to reach the text backbone."""
     cur = model
     if hasattr(cur, "base_model") and hasattr(cur.base_model, "model"):
         cur = cur.base_model.model
+    # Multimodal conditional generation (e.g. Qwen3_5ForConditionalGeneration):
+    # cur.model is Qwen3_5Model -> cur.model.language_model is Qwen3_5TextModel
+    if hasattr(cur, "model") and hasattr(cur.model, "language_model"):
+        lm = cur.model.language_model
+        return lm.model if hasattr(lm, "model") else lm
+    if hasattr(cur, "language_model"):
+        lm = cur.language_model
+        return lm.model if hasattr(lm, "model") else lm
     if hasattr(cur, "model"):
         return cur.model
-    raise AttributeError("Could not locate transformer backbone `.model` on model.")
+    raise AttributeError(
+        f"Could not locate text transformer backbone on {type(cur).__name__}."
+    )
 
 
 def _resolve_lm_head(model: Any) -> Any:
     cur = model
     if hasattr(cur, "base_model") and hasattr(cur.base_model, "model"):
         cur = cur.base_model.model
-    if hasattr(cur, "lm_head"):
+    if hasattr(cur, "lm_head") and cur.lm_head is not None:
         return cur.lm_head
-    return cur.get_output_embeddings()
+    if hasattr(cur, "language_model") and hasattr(cur.language_model, "lm_head"):
+        return cur.language_model.lm_head
+    out_emb = cur.get_output_embeddings()
+    if out_emb is not None:
+        return out_emb
+    raise AttributeError(f"Could not locate lm_head on {type(cur).__name__}.")
 
 
 @dataclass
@@ -314,3 +578,13 @@ def compute_replay_reverse_kl_loss(
     delta = (frozen_airline_logprobs - student_logprobs).clamp(-20.0, 20.0)
     k3 = torch.exp(delta) - delta - 1.0
     return (k3 * mask).sum() / denom
+
+
+def compute_weighted_sft_nll_loss(
+    student_logprobs: Any,
+    token_weights: Any,
+) -> Any:
+    """Weighted assistant-only negative log-likelihood for cold-start SFT."""
+    w = token_weights.float()
+    denom = w.sum().clamp(min=1.0)
+    return -(student_logprobs * w).sum() / denom

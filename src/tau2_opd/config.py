@@ -9,7 +9,7 @@ from typing import List, Optional
 
 @dataclass
 class ModelConfig:
-    base_model_id: str = "Qwen/Qwen3-14B"
+    base_model_id: str = "Qwen/Qwen3.5-9B"
     dtype: str = "bfloat16"
     enable_thinking: bool = True
     max_think_tokens_per_turn: int = 768
@@ -69,8 +69,6 @@ class LossConfig:
     opsd_weight: float = 0.0
     grpo_weight: float = 1.5
     positive_sft_weight: float = 0.12
-    correction_sft_weight: float = 0.0
-    correction_think_weight: float = 0.0
     hint_distill_enabled: bool = True
     hint_rollouts_per_task: int = 4
     hint_sft_weight: float = 0.18
@@ -87,6 +85,11 @@ class LossConfig:
     sft_first_epoch_only: bool = True
     chunk_size: int = 512
     skip_all_pass_groups: bool = False
+    shaping_enabled: bool = True
+    penalty_dropped_rt_legs: float = 0.50
+    penalty_spurious_mutation: float = 0.50
+    penalty_runaway_think: float = 0.30
+    penalty_placeholder_args: float = 0.20
 
 
 @dataclass
@@ -103,7 +106,7 @@ class OptimConfig:
 
 @dataclass
 class DataConfig:
-    train_tasks_path: str = "data/airline_train_augmented.json"
+    train_tasks_path: str = "data/airline_synth_only_train.json"
     holdout_ids_path: str = "data/holdout_ids.json"
     official_task_ratio: float = 1.0
     dev_probe_num_tasks: int = 8

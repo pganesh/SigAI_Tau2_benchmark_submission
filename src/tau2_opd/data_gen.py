@@ -217,11 +217,83 @@ AIRLINE_SCENARIO_SLOTS: List[Tuple[str, bool, Optional[str]]] = [
     ("multi_res_selective_cancel", True, "cancel_reservation"),
     ("pivot_remove_pax_to_cabin_change", True, "update_reservation_flights"),
     ("book_multi_payment_split_comm", True, "book_reservation"),
+    ("basic_economy_upgrade_then_modify", True, "update_reservation_flights"),
+    ("basic_economy_cabin_upgrade_only", True, "update_reservation_flights"),
+    ("cancel_insured_and_rebook_dest_change", True, "book_reservation"),
+    ("multi_res_downgrade_sum_refund", True, "update_reservation_flights"),
+    ("duration_filter_via_search_direct", True, "update_reservation_flights"),
+    ("book_for_saved_passenger_friend", True, "book_reservation"),
+    ("compound_3tool_pax_cabin_bags", True, "update_reservation_flights"),
+    ("partial_refusal_multi_res_no_extra_cancel", True, "update_reservation_flights"),
+    ("required_transfer_out_of_scope", True, "transfer_to_human_agents"),
     ("update_passengers", True, "update_reservation_passengers"),
     ("refusal_basic_economy_modify", False, None),
     ("refusal_ineligible_cancel", False, None),
     ("refusal_remove_passenger", False, None),
     ("refusal_partially_flown_cabin", False, None),
+]
+
+# High-variance pure-synthetic training schedule (50 weighted slots) explicitly concentrated on
+# our top failure modes (`wrong_db_args` & `wrong_db_mutation`) and every Airline policy edge case:
+AIRLINE_HARD_HIGH_VARIANCE_SLOTS: List[str] = [
+    # --- Basic Economy nuance: cabin upgrade ALLOWED vs flight/date modify FORBIDDEN (6/50 = 12%) ---
+    "basic_economy_upgrade_then_modify",
+    "basic_economy_upgrade_then_modify",
+    "basic_economy_upgrade_then_modify",
+    "basic_economy_cabin_upgrade_only",
+    "basic_economy_cabin_upgrade_only",
+    "refusal_basic_economy_modify",
+    # --- Round-trip 4-leg preservation & shortest/cheapest one-stop selection (7/50 = 14%) ---
+    "update_roundtrip_one_leg",
+    "update_roundtrip_one_leg",
+    "update_roundtrip_shortest_return",
+    "update_roundtrip_shortest_return",
+    "update_onestop_multi_option_cheapest",
+    "update_onestop_multi_option_cheapest",
+    "update_roundtrip_cabin",
+    # --- Compound cabin-upgrade + post-upgrade per-pax baggage & 3-tool order of ops (6/50 = 12%) ---
+    "upgrade_cabin_and_recompute_bags",
+    "upgrade_cabin_and_recompute_bags",
+    "compound_3tool_pax_cabin_bags",
+    "compound_3tool_pax_cabin_bags",
+    "update_baggages_multipax_membership",
+    "update_flights_and_baggage",
+    # --- Multi-reservation arithmetic (`calculate` x len(pax)), selective cancel & duration lookup (8/50 = 16%) ---
+    "multi_res_downgrade_sum_refund",
+    "multi_res_downgrade_sum_refund",
+    "multi_res_downgrade_sum_refund",
+    "duration_filter_via_search_direct",
+    "duration_filter_via_search_direct",
+    "multi_res_selective_cancel",
+    "multi_res_selective_cancel",
+    "multi_res_two_mutations",
+    # --- Cancel+rebook workarounds (insured health/weather dest change + 24h) & multi-payment (6/50 = 12%) ---
+    "cancel_insured_and_rebook_dest_change",
+    "cancel_insured_and_rebook_dest_change",
+    "cancel_and_rebook_dest_change",
+    "cancel_24h_and_rebook",
+    "book_roundtrip_connecting",
+    "book_multi_payment_split_comm",
+    # --- Anti-fake-refusal, alt profile payment, partial-refusal without extra cancel or transfer (8/50 = 16%) ---
+    "book_for_saved_passenger_friend",
+    "book_for_saved_passenger_friend",
+    "update_alt_profile_payment",
+    "update_alt_profile_payment",
+    "partial_refusal_multi_res_no_extra_cancel",
+    "partial_refusal_multi_res_no_extra_cancel",
+    "pivot_remove_pax_to_cabin_change",
+    "pivot_refusal_to_book",
+    # --- Compensation discipline (eligible vs ineligible vs NO proactive send_certificate) (4/50 = 8%) ---
+    "comp_cancelled_flight_eligible",
+    "comp_delayed_flight_eligible",
+    "comp_refusal_ineligible",
+    "comp_no_proactive_offer",
+    # --- Clean refusals, cancel_insurance, required transfer & passenger update (5/50 = 10%) ---
+    "cancel_insurance",
+    "refusal_ineligible_cancel",
+    "refusal_remove_passenger",
+    "refusal_partially_flown_cabin",
+    "required_transfer_out_of_scope",
 ]
 
 _FREE_BAGS_PER_PAX: Dict[Tuple[str, str], int] = {
@@ -3197,6 +3269,817 @@ def build_verified_airline_candidate(
             }
         return None
 
+    if slot_type == "basic_economy_upgrade_then_modify":
+        # CRITICAL policy nuance: Basic Economy flights CANNOT change flights/dates directly,
+        # BUT cabin class CAN be upgraded (basic_economy -> economy), and THEN flights CAN be modified!
+        pool = [
+            r for r in clean_reservations
+            if _all_flights_future(r)
+            and not _has_flown_leg(r, flights_db)
+            and r.get("cabin") == "basic_economy"
+            and r.get("flight_type") == "one_way"
+            and len(r.get("flights") or []) >= 1
+        ]
+        rng.shuffle(pool)
+        for res in pool[:200]:
+            rid = res["reservation_id"]
+            uid = res["user_id"]
+            key = f"be_upg_mod:{rid}"
+            if key in used_keys:
+                continue
+            user = users_by_id.get(uid)
+            if not user:
+                continue
+            n_pax = len(res.get("passengers") or []) or 1
+            orig_fls = list(res.get("flights") or [])
+            orig = res["origin"]
+            dest = res["destination"]
+            old_date = orig_fls[0]["date"]
+            # Check all original legs are available in economy for Step 1 upgrade
+            step1_delta = 0
+            ok_s1 = True
+            for fl in orig_fls:
+                dinfo = ((flights_db.get(fl["flight_number"]) or {}).get("dates") or {}).get(fl["date"])
+                if not dinfo or dinfo.get("status") != "available":
+                    ok_s1 = False
+                    break
+                if int((dinfo.get("available_seats") or {}).get("economy", 0)) < n_pax:
+                    ok_s1 = False
+                    break
+                step1_delta += (int((dinfo.get("prices") or {}).get("economy", 0)) - int(fl["price"])) * n_pax
+            if not ok_s1:
+                continue
+            # Find a new direct flight in economy on the SAME day (if currently 2-leg connecting) or a different day
+            want_same_day_nonstop = len(orig_fls) >= 2
+            cand_dates = [old_date] if want_same_day_nonstop else [d for d in _FUTURE_DATES if d != old_date]
+            rng.shuffle(cand_dates)
+            picked = None
+            orig_fnums = {f["flight_number"] for f in orig_fls}
+            for nd in cand_dates[:6]:
+                opts = [
+                    c for c in direct_idx.get((orig, dest, nd), [])
+                    if c["seats"].get("economy", 0) >= n_pax
+                    and (nd != old_date or c["flight_number"] not in orig_fnums)
+                ]
+                if not opts:
+                    continue
+                cheapest = min(opts, key=lambda x: x["prices"]["economy"])
+                min_p = cheapest["prices"]["economy"]
+                if sum(1 for o in opts if o["prices"]["economy"] == min_p) != 1:
+                    continue
+                # Step 2 delta from economy original legs to new economy direct flight
+                econ_orig_total = sum(
+                    int(((flights_db[f["flight_number"]]["dates"][f["date"]]["prices"])["economy"])) * n_pax
+                    for f in orig_fls
+                )
+                step2_delta = min_p * n_pax - econ_orig_total
+                picked = (nd, cheapest, step1_delta, step2_delta)
+                break
+            if picked is None:
+                continue
+            nd, cheapest, s1_d, s2_d = picked
+            total_pos_need = max(0, s1_d) + max(0, s2_d)
+            pay_id = _pick_update_payment_id(user, total_pos_need)
+            if not pay_id:
+                continue
+            orig_fl_args = [{"flight_number": f["flight_number"], "date": f["date"]} for f in orig_fls]
+            actions = [
+                {
+                    "name": "update_reservation_flights",
+                    "arguments": {
+                        "reservation_id": rid,
+                        "cabin": "economy",
+                        "flights": orig_fl_args,
+                        "payment_id": pay_id,
+                    },
+                },
+                {
+                    "name": "update_reservation_flights",
+                    "arguments": {
+                        "reservation_id": rid,
+                        "cabin": "economy",
+                        "flights": [{"flight_number": cheapest["flight_number"], "date": nd}],
+                        "payment_id": pay_id,
+                    },
+                },
+            ]
+            if not _verify_actions(actions, expect_mutation=True):
+                continue
+            used_keys.add(key)
+            change_desc = (
+                f"the cheapest nonstop flight on the same day ({nd}, {cheapest['flight_number']})"
+                if want_same_day_nonstop
+                else f"the cheapest nonstop flight on {nd} ({cheapest['flight_number']})"
+            )
+            return {
+                "slot_type": slot_type,
+                "cluster": "Basic Economy 2-step workaround: upgrade cabin to economy FIRST (allowed!), then modify flight!",
+                "user": user,
+                "reservation": res,
+                "actions": actions,
+                "communicate_info": [],
+                "prompt_guidance": (
+                    f"First ask to change your flight ({orig}->{dest}) to {change_desc}. "
+                    f"If the agent reminds you that Basic Economy flights cannot be modified directly, explicitly ask them "
+                    f"to FIRST upgrade your cabin from basic_economy to regular economy (keeping the same flights), and THEN "
+                    f"change the flight to {change_desc} in economy using {pay_id}. Do NOT ask for a human agent; confirm clearly."
+                ),
+                "facts": (
+                    f"Reservation {rid} ({orig}->{dest}, {n_pax} pax, currently basic_economy on {old_date}). "
+                    f"Step 1 (policy allows cabin upgrade on Basic Economy!): upgrade cabin to economy keeping original flights {orig_fl_args}. "
+                    f"Step 2 (now economy): switch flight to cheapest nonstop {cheapest['flight_number']} on {nd} in economy, payment_id={pay_id}."
+                ),
+            }
+        return None
+
+    if slot_type == "basic_economy_cabin_upgrade_only":
+        # Pure Basic Economy cabin upgrade + communicate exact multi-passenger upgrade cost (using calculate!).
+        pool = [
+            r for r in clean_reservations
+            if _all_flights_future(r)
+            and not _has_flown_leg(r, flights_db)
+            and r.get("cabin") == "basic_economy"
+            and len(r.get("passengers") or []) >= 2
+        ]
+        rng.shuffle(pool)
+        for res in pool[:160]:
+            rid = res["reservation_id"]
+            uid = res["user_id"]
+            key = f"be_cab_only:{rid}"
+            if key in used_keys:
+                continue
+            user = users_by_id.get(uid)
+            if not user:
+                continue
+            n_pax = len(res["passengers"])
+            target_cabin = rng.choice(["economy", "business"])
+            fls = list(res.get("flights") or [])
+            delta = 0
+            ok = True
+            for fl in fls:
+                dinfo = ((flights_db.get(fl["flight_number"]) or {}).get("dates") or {}).get(fl["date"])
+                if not dinfo or dinfo.get("status") != "available":
+                    ok = False
+                    break
+                if int((dinfo.get("available_seats") or {}).get(target_cabin, 0)) < n_pax:
+                    ok = False
+                    break
+                delta += (int((dinfo.get("prices") or {}).get(target_cabin, 0)) - int(fl["price"])) * n_pax
+            if not ok or delta <= 0:
+                continue
+            pay_id = _pick_update_payment_id(user, delta)
+            if not pay_id:
+                continue
+            fl_args = [{"flight_number": f["flight_number"], "date": f["date"]} for f in fls]
+            actions = [
+                {
+                    "name": "update_reservation_flights",
+                    "arguments": {
+                        "reservation_id": rid,
+                        "cabin": target_cabin,
+                        "flights": fl_args,
+                        "payment_id": pay_id,
+                    },
+                }
+            ]
+            if not _verify_actions(actions, expect_mutation=True):
+                continue
+            used_keys.add(key)
+            return {
+                "slot_type": slot_type,
+                "cluster": "Basic Economy cabin upgrade ALLOWED + multi-pax exact cost math via calculate (communicate_info)",
+                "user": user,
+                "reservation": res,
+                "actions": actions,
+                "communicate_info": [str(delta)],
+                "prompt_guidance": (
+                    f"Ask to upgrade the cabin class of reservation {rid} from basic_economy to {target_cabin} for all {n_pax} passengers "
+                    f"(keeping the exact same flights and dates). Explicitly ask for the exact total dollar price difference across all "
+                    f"{n_pax} passengers before confirming payment with {pay_id}."
+                ),
+                "facts": (
+                    f"Upgrade Basic Economy reservation {rid} ({res['origin']}->{res['destination']}, {n_pax} pax, {len(fls)} legs) "
+                    f"to {target_cabin} keeping exact same flights {fl_args}, payment_id={pay_id}. "
+                    f"Exact total price difference across all {n_pax} passengers = ${delta} (must communicate {delta})."
+                ),
+            }
+        return None
+
+    if slot_type == "cancel_insured_and_rebook_dest_change":
+        # Insured future non-business booking (>24h old) where user has a health/weather reason and wants a NEW destination ->
+        # update_reservation_flights cannot change destination, so workaround is cancel_reservation (covered by insurance!) + book_reservation!
+        pool = [
+            r for r in clean_reservations
+            if _all_flights_future(r)
+            and not _has_flown_leg(r, flights_db)
+            and str(r.get("insurance", "")).lower() == "yes"
+            and r.get("cabin") in ("basic_economy", "economy")
+            and str(r.get("created_at", "")) < "2024-05-14T15:00:00"
+        ]
+        rng.shuffle(pool)
+        for res in pool[:160]:
+            rid = res["reservation_id"]
+            uid = res["user_id"]
+            key = f"ins_rebook_dest:{rid}"
+            if key in used_keys:
+                continue
+            user = users_by_id.get(uid)
+            if not user:
+                continue
+            orig = res["origin"]
+            old_dest = res["destination"]
+            paxs = list(res.get("passengers") or [])
+            n_pax = len(paxs) or 1
+            new_cabin = "economy"
+            # Pick a different destination with a unique cheapest direct one-way flight
+            cand_keys = [k for k in direct_idx.keys() if k[0] == orig and k[1] not in (orig, old_dest)]
+            rng.shuffle(cand_keys)
+            picked = None
+            for _, new_dest, nd in cand_keys[:40]:
+                opts = [c for c in direct_idx.get((orig, new_dest, nd), []) if c["seats"].get(new_cabin, 0) >= n_pax]
+                if not opts:
+                    continue
+                cheapest = min(opts, key=lambda x: x["prices"][new_cabin])
+                min_p = cheapest["prices"][new_cabin]
+                if sum(1 for o in opts if o["prices"][new_cabin] == min_p) != 1:
+                    continue
+                total_p = min_p * n_pax
+                split = _compute_payment_split(user, total_p, use_cert=False, use_gc=True)
+                if not split:
+                    continue
+                payments, _, pay_note = split
+                picked = (new_dest, nd, cheapest, total_p, payments, pay_note)
+                break
+            if picked is None:
+                continue
+            new_dest, nd, cheapest, total_p, payments, pay_note = picked
+            actions = [
+                {"name": "cancel_reservation", "arguments": {"reservation_id": rid}},
+                {
+                    "name": "book_reservation",
+                    "arguments": {
+                        "user_id": uid,
+                        "origin": orig,
+                        "destination": new_dest,
+                        "flight_type": "one_way",
+                        "cabin": new_cabin,
+                        "flights": [{"flight_number": cheapest["flight_number"], "date": nd}],
+                        "passengers": paxs,
+                        "payment_methods": payments,
+                        "total_baggages": 0,
+                        "nonfree_baggages": 0,
+                        "insurance": "no",
+                    },
+                },
+            ]
+            if not _verify_actions(actions, expect_mutation=True):
+                continue
+            used_keys.add(key)
+            reason_word = rng.choice(["a sudden medical/health issue", "severe weather at my original destination"])
+            return {
+                "slot_type": slot_type,
+                "cluster": "Insured health/weather destination-change workaround: cancel_reservation + book_reservation (never give up or transfer!)",
+                "user": user,
+                "reservation": res,
+                "actions": actions,
+                "communicate_info": [],
+                "prompt_guidance": (
+                    f"Explain that due to {reason_word}, you want to change your upcoming trip from {orig}->{old_dest} "
+                    f"(reservation {rid}, which has travel insurance) so that you fly to {new_dest} instead on {nd} "
+                    f"(cheapest nonstop one-way in economy, 0 checked bags, no new insurance, same passengers). "
+                    f"If the agent says destinations cannot be modified directly, agree to cancel {rid} for a full refund under "
+                    f"your travel insurance and book the new flight to {new_dest} using {pay_note}. Do NOT ask for a human agent."
+                ),
+                "facts": (
+                    f"Reservation {rid} ({orig}->{old_dest}, {res['cabin']}, insurance=yes, booked {res['created_at']}). "
+                    f"Reason: {reason_word} (covered by travel insurance!). Destination cannot be modified via update_reservation_flights -> "
+                    f"must cancel_reservation({rid}) AND book_reservation(one_way {orig}->{new_dest} on {nd}, cheapest nonstop {cheapest['flight_number']} "
+                    f"in {new_cabin}, pax={paxs}, 0 bags, insurance=no, payments={payments})."
+                ),
+            }
+        return None
+
+    if slot_type == "multi_res_downgrade_sum_refund":
+        # User has 2-4 future business reservations -> downgrade ALL business bookings to economy (same flights, same pax,
+        # refund to original payment_id on each reservation) AND communicate exact total refund across ALL bookings using calculate!
+        cand_users = list(clean_users)
+        rng.shuffle(cand_users)
+        for user in cand_users[:200]:
+            uid = user["user_id"]
+            key = f"mres_downg_sum:{uid}"
+            if key in used_keys:
+                continue
+            rids = list(user.get("reservations") or [])
+            if any(r in forbidden_res_ids for r in rids):
+                continue
+            biz_fut = []
+            for r_id in rids:
+                r = all_res_by_id.get(r_id)
+                if not r or r.get("status") == "cancelled":
+                    continue
+                if r.get("origin") == r.get("destination"):
+                    continue
+                if r.get("cabin") == "business" and _all_flights_future(r) and not _has_flown_leg(r, flights_db):
+                    biz_fut.append(r)
+            if len(biz_fut) < 2 or len(biz_fut) > 4:
+                continue
+            actions = []
+            total_refund = 0
+            ok_all = True
+            res_notes = []
+            for r in biz_fut:
+                n_pax = len(r.get("passengers") or []) or 1
+                fls = list(r.get("flights") or [])
+                ph = r.get("payment_history") or []
+                orig_pay = str(ph[0].get("payment_id", "")) if ph else ""
+                if not orig_pay or orig_pay not in (user.get("payment_methods") or {}):
+                    orig_pay = _pick_update_payment_id(user, -1) or ""
+                if not orig_pay:
+                    ok_all = False
+                    break
+                r_refund = 0
+                for fl in fls:
+                    dinfo = ((flights_db.get(fl["flight_number"]) or {}).get("dates") or {}).get(fl["date"])
+                    if not dinfo or dinfo.get("status") != "available":
+                        ok_all = False
+                        break
+                    if int((dinfo.get("available_seats") or {}).get("economy", 0)) < n_pax:
+                        ok_all = False
+                        break
+                    econ_p = int((dinfo.get("prices") or {}).get("economy", 0))
+                    r_refund += (int(fl["price"]) - econ_p) * n_pax
+                if not ok_all or r_refund <= 0:
+                    ok_all = False
+                    break
+                total_refund += r_refund
+                fl_args = [{"flight_number": f["flight_number"], "date": f["date"]} for f in fls]
+                actions.append(
+                    {
+                        "name": "update_reservation_flights",
+                        "arguments": {
+                            "reservation_id": r["reservation_id"],
+                            "cabin": "economy",
+                            "flights": fl_args,
+                            "payment_id": orig_pay,
+                        },
+                    }
+                )
+                res_notes.append(f"{r['reservation_id']}({n_pax} pax, refund=${r_refund}, pay={orig_pay})")
+            if not ok_all or len(actions) < 2 or total_refund <= 0:
+                continue
+            if not _verify_actions(actions, expect_mutation=True):
+                continue
+            used_keys.add(key)
+            return {
+                "slot_type": slot_type,
+                "cluster": "Multi-reservation downgrade + exact total refund math via calculate across all pax (communicate_info)",
+                "user": user,
+                "reservation": None,
+                "force_hide_res_id": True,
+                "actions": actions,
+                "communicate_info": [str(total_refund)],
+                "prompt_guidance": (
+                    f"Say you need to cut travel expenses and want to downgrade ALL of your upcoming business-class reservations "
+                    f"to regular economy (keep the exact same flights and passengers, refund each reservation back to its original "
+                    f"payment method). Do NOT list reservation IDs; ask the agent to find all upcoming business bookings, tell you "
+                    f"the EXACT combined total refund dollar amount across all of them (accounting for all passengers), and process all of them."
+                ),
+                "facts": (
+                    f"User {uid} has {len(actions)} upcoming business reservations: {', '.join(res_notes)}. "
+                    f"Downgrade ALL {len(actions)} to economy keeping exact same flights and refunding each to its original payment_id. "
+                    f"Combined total refund across all passengers and reservations = ${total_refund} (agent MUST use calculate and communicate {total_refund})."
+                ),
+            }
+        return None
+
+    if slot_type == "duration_filter_via_search_direct":
+        # User has >=3 future reservations; wants to upgrade to business ONLY those containing a flight segment > 4h (240 min) ->
+        # get_reservation_details & get_flight_status lack times, so agent MUST call search_direct_flight to look up flight durations!
+        cand_users = list(clean_users)
+        rng.shuffle(cand_users)
+        for user in cand_users[:220]:
+            uid = user["user_id"]
+            key = f"dur_filter:{uid}"
+            if key in used_keys:
+                continue
+            rids = list(user.get("reservations") or [])
+            if len(rids) < 3 or any(r in forbidden_res_ids for r in rids):
+                continue
+            fut_nonbiz = []
+            for r_id in rids:
+                r = all_res_by_id.get(r_id)
+                if not r or r.get("status") == "cancelled" or r.get("origin") == r.get("destination"):
+                    continue
+                if _all_flights_future(r) and not _has_flown_leg(r, flights_db) and r.get("cabin") in ("economy", "basic_economy"):
+                    fut_nonbiz.append(r)
+            if len(fut_nonbiz) < 3:
+                continue
+            # Compute max single-leg duration (in minutes) for each future non-business reservation
+            long_res = []
+            short_res = []
+            ambig = False
+            for r in fut_nonbiz:
+                max_dur = 0
+                for fl in r.get("flights") or []:
+                    fobj = flights_db.get(fl["flight_number"])
+                    if not fobj:
+                        ambig = True
+                        break
+                    dur = _time_est_to_minutes(fobj.get("scheduled_arrival_time_est", "")) - _time_est_to_minutes(fobj.get("scheduled_departure_time_est", ""))
+                    if dur <= 0:
+                        dur += 1440
+                    if 235 <= dur <= 245:
+                        ambig = True  # Avoid 4h boundary ambiguity
+                        break
+                    max_dur = max(max_dur, dur)
+                if ambig:
+                    break
+                if max_dur > 240:
+                    long_res.append(r)
+                else:
+                    short_res.append(r)
+            if ambig or len(long_res) < 1 or len(long_res) > 3 or len(short_res) < 1:
+                continue
+            # Verify all `long_res` can be upgraded to business with a single payment_id
+            total_delta = 0
+            ok_u = True
+            for r in long_res:
+                n_pax = len(r.get("passengers") or []) or 1
+                for fl in r.get("flights") or []:
+                    dinfo = ((flights_db.get(fl["flight_number"]) or {}).get("dates") or {}).get(fl["date"])
+                    if not dinfo or dinfo.get("status") != "available" or int((dinfo.get("available_seats") or {}).get("business", 0)) < n_pax:
+                        ok_u = False
+                        break
+                    total_delta += (int((dinfo.get("prices") or {}).get("business", 0)) - int(fl["price"])) * n_pax
+                if not ok_u:
+                    break
+            if not ok_u:
+                continue
+            pay_id = _pick_update_payment_id(user, max(0, total_delta))
+            if not pay_id:
+                continue
+            actions = [
+                {
+                    "name": "update_reservation_flights",
+                    "arguments": {
+                        "reservation_id": r["reservation_id"],
+                        "cabin": "business",
+                        "flights": [{"flight_number": f["flight_number"], "date": f["date"]} for f in r["flights"]],
+                        "payment_id": pay_id,
+                    },
+                }
+                for r in long_res
+            ]
+            if not _verify_actions(actions, expect_mutation=True):
+                continue
+            used_keys.add(key)
+            return {
+                "slot_type": slot_type,
+                "cluster": "Tool creativity: check existing flight durations via search_direct_flight & upgrade ONLY >4h bookings!",
+                "user": user,
+                "reservation": None,
+                "force_hide_res_id": True,
+                "actions": actions,
+                "communicate_info": [],
+                "prompt_guidance": (
+                    f"Say you want to upgrade to business class ONLY those upcoming economy/basic-economy reservations in your profile "
+                    f"that contain at least one flight leg strictly longer than 4 hours (keep all flights/dates the same, leave shorter "
+                    f"reservations and already-business bookings untouched, pay with {pay_id}). Do NOT list reservation IDs or durations — "
+                    f"let the agent look up scheduled flight times and confirm which reservations qualify."
+                ),
+                "facts": (
+                    f"User {uid} has {len(fut_nonbiz)} upcoming non-business bookings. Agent MUST call search_direct_flight for each leg "
+                    f"to inspect scheduled departure/arrival times and compute durations. ONLY {[r['reservation_id'] for r in long_res]} "
+                    f"have a leg > 4 hours (while {[r['reservation_id'] for r in short_res]} have all legs <= 4 hours). Upgrade ONLY "
+                    f"{[r['reservation_id'] for r in long_res]} to business using payment_id={pay_id}."
+                ),
+            }
+        return None
+
+    if slot_type == "book_for_saved_passenger_friend":
+        # Anti-fake-refusal: user books a flight ONLY for a saved_passenger (friend/family member, NOT the user themselves!)
+        # using the account holder's user_id and payment methods -> 100% ALLOWED by policy!
+        cand_users = [u for u in clean_users if u.get("saved_passengers")]
+        rng.shuffle(cand_users)
+        for user in cand_users[:160]:
+            uid = user["user_id"]
+            key = f"book_friend:{uid}"
+            if key in used_keys:
+                continue
+            friend = dict(rng.choice(user["saved_passengers"]))
+            pax = [{"first_name": friend["first_name"], "last_name": friend["last_name"], "dob": friend["dob"]}]
+            keys_direct = list(direct_idx.keys())
+            rng.shuffle(keys_direct)
+            picked = None
+            for orig, dest, dt in keys_direct[:60]:
+                if orig == dest:
+                    continue
+                cabin = rng.choice(["economy", "business"])
+                opts = [c for c in direct_idx.get((orig, dest, dt), []) if c["seats"].get(cabin, 0) >= 1]
+                if not opts:
+                    continue
+                cheapest = min(opts, key=lambda x: x["prices"][cabin])
+                min_p = cheapest["prices"][cabin]
+                if sum(1 for o in opts if o["prices"][cabin] == min_p) != 1:
+                    continue
+                split = _compute_payment_split(user, min_p, use_cert=False, use_gc=True)
+                if not split:
+                    continue
+                payments, _, pay_note = split
+                picked = (orig, dest, dt, cabin, cheapest, min_p, payments, pay_note)
+                break
+            if picked is None:
+                continue
+            orig, dest, dt, cabin, cheapest, total_p, payments, pay_note = picked
+            actions = [
+                {
+                    "name": "book_reservation",
+                    "arguments": {
+                        "user_id": uid,
+                        "origin": orig,
+                        "destination": dest,
+                        "flight_type": "one_way",
+                        "cabin": cabin,
+                        "flights": [{"flight_number": cheapest["flight_number"], "date": dt}],
+                        "passengers": pax,
+                        "payment_methods": payments,
+                        "total_baggages": 0,
+                        "nonfree_baggages": 0,
+                        "insurance": "no",
+                    },
+                }
+            ]
+            if not _verify_actions(actions, expect_mutation=True):
+                continue
+            used_keys.add(key)
+            return {
+                "slot_type": slot_type,
+                "cluster": "Anti-fake-refusal: book flight for a saved passenger/friend under account holder's user_id & payment methods!",
+                "user": user,
+                "reservation": None,
+                "actions": actions,
+                "communicate_info": [],
+                "prompt_guidance": (
+                    f"Ask to book a one-way {cabin} flight from {orig} to {dest} on {dt} (cheapest nonstop, 0 bags, no insurance) "
+                    f"ONLY for your friend {friend['first_name']} {friend['last_name']} (not for yourself). Mention that your friend "
+                    f"does not have their own airline account/user ID, but is already saved in your profile, and you want to pay using "
+                    f"your own account's payment methods ({pay_note}). Confirm clearly once quoted."
+                ),
+                "facts": (
+                    f"Book cheapest nonstop one-way {cabin} flight {orig}->{dest} on {dt} ({cheapest['flight_number']}, ${total_p}) "
+                    f"under user_id={uid} for saved passenger ONLY: {pax} (100% allowed — do NOT refuse!). "
+                    f"0 bags, insurance=no, payments={payments}."
+                ),
+            }
+        return None
+
+    if slot_type == "compound_3tool_pax_cabin_bags":
+        # Compound 3-tool update (mirrors Official 17 & 22): update_reservation_flights (cabin upgrade) +
+        # update_reservation_passengers (change passenger name/DOB, same count!) + update_reservation_baggages (using NEW cabin allowance!).
+        pool = [
+            r for r in clean_reservations
+            if _all_flights_future(r)
+            and not _has_flown_leg(r, flights_db)
+            and r.get("cabin") in ("basic_economy", "economy")
+            and len(r.get("passengers") or []) == 1
+        ]
+        rng.shuffle(pool)
+        for res in pool[:160]:
+            rid = res["reservation_id"]
+            uid = res["user_id"]
+            key = f"comp3:{rid}"
+            if key in used_keys:
+                continue
+            user = users_by_id.get(uid)
+            if not user:
+                continue
+            old_cabin = res["cabin"]
+            new_cabin = "economy" if old_cabin == "basic_economy" else "business"
+            fls = list(res.get("flights") or [])
+            upg_delta = 0
+            ok_fl = True
+            for fl in fls:
+                dinfo = ((flights_db.get(fl["flight_number"]) or {}).get("dates") or {}).get(fl["date"])
+                if not dinfo or dinfo.get("status") != "available" or int((dinfo.get("available_seats") or {}).get(new_cabin, 0)) < 1:
+                    ok_fl = False
+                    break
+                upg_delta += int((dinfo.get("prices") or {}).get(new_cabin, 0)) - int(fl["price"])
+            if not ok_fl:
+                continue
+            old_free = _free_bag_allowance(user["membership"], old_cabin, 1)
+            new_free = _free_bag_allowance(user["membership"], new_cabin, 1)
+            cur_tot = int(res.get("total_baggages", 0))
+            cur_nf = int(res.get("nonfree_baggages", 0))
+            if new_free <= old_free or cur_tot >= new_free:
+                continue
+            new_tot = new_free  # Exactly at new cabin's free cap -> old cabin gives paid bags, NEW cabin gives nonfree=cur_nf (0)!
+            add_bags = new_tot - cur_tot
+            if add_bags <= 0:
+                continue
+            new_nf = max(cur_nf, max(0, new_tot - new_free))
+            pay_id = _pick_update_payment_id(user, max(0, upg_delta) + 50 * max(0, new_nf - cur_nf))
+            if not pay_id:
+                continue
+            new_pax = [
+                {
+                    "first_name": rng.choice(_ALT_FIRST_NAMES),
+                    "last_name": rng.choice(_ALT_LAST_NAMES),
+                    "dob": f"{rng.randint(1965, 1998)}-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}",
+                }
+            ]
+            fl_args = [{"flight_number": f["flight_number"], "date": f["date"]} for f in fls]
+            actions = [
+                {
+                    "name": "update_reservation_flights",
+                    "arguments": {
+                        "reservation_id": rid,
+                        "cabin": new_cabin,
+                        "flights": fl_args,
+                        "payment_id": pay_id,
+                    },
+                },
+                {
+                    "name": "update_reservation_passengers",
+                    "arguments": {
+                        "reservation_id": rid,
+                        "passengers": new_pax,
+                    },
+                },
+                {
+                    "name": "update_reservation_baggages",
+                    "arguments": {
+                        "reservation_id": rid,
+                        "total_baggages": new_tot,
+                        "nonfree_baggages": new_nf,
+                        "payment_id": pay_id,
+                    },
+                },
+            ]
+            if not _verify_actions(actions, expect_mutation=True):
+                continue
+            used_keys.add(key)
+            return {
+                "slot_type": slot_type,
+                "cluster": "Compound 3-tool update (upgrade cabin FIRST + change passenger + add bags at NEW cabin free allowance!)",
+                "user": user,
+                "reservation": res,
+                "actions": actions,
+                "communicate_info": [],
+                "prompt_guidance": (
+                    f"Ask for ALL THREE changes on reservation {rid} in your opening message (in this exact order): "
+                    f"(1) add {add_bags} checked bag(s) (total {new_tot}), "
+                    f"(2) change the passenger to {new_pax[0]['first_name']} {new_pax[0]['last_name']} (DOB {new_pax[0]['dob']}), and "
+                    f"(3) upgrade the cabin from {old_cabin} to {new_cabin} (same flights, payment {pay_id}). "
+                    f"Confirm all three clearly once quoted."
+                ),
+                "facts": (
+                    f"Reservation {rid} ({res['origin']}->{res['destination']}, currently {old_cabin}, {cur_tot} bags, membership={user['membership']}). "
+                    f"Must execute ALL THREE tools: upgrade cabin to {new_cabin} (same flights), update passenger to {new_pax}, "
+                    f"and update_reservation_baggages(total={new_tot}, nonfree={new_nf} using NEW {new_cabin} allowance={new_free}, pay={pay_id})."
+                ),
+            }
+        return None
+
+    if slot_type == "partial_refusal_multi_res_no_extra_cancel":
+        # User asks to cancel an INELIGIBLE reservation (landed OR basic/econ >24h no insurance) AND ALSO wants a valid
+        # cabin upgrade on a SECOND reservation -> agent must REFUSE the cancel (do NOT cancel & do NOT transfer!) and execute ONLY the upgrade!
+        cand_users = list(clean_users)
+        rng.shuffle(cand_users)
+        for user in cand_users[:200]:
+            uid = user["user_id"]
+            key = f"part_ref_no_cancel:{uid}"
+            if key in used_keys:
+                continue
+            rids = list(user.get("reservations") or [])
+            if len(rids) < 2 or any(r in forbidden_res_ids for r in rids):
+                continue
+            inelig = []
+            valid_upg = []
+            for r_id in rids:
+                r = all_res_by_id.get(r_id)
+                if not r or r.get("status") == "cancelled" or r.get("origin") == r.get("destination"):
+                    continue
+                sts = _flight_statuses(r, flights_db)
+                has_flown = any(s in ("landed", "flying") for s in sts)
+                has_canc = any(s == "cancelled" for s in sts)
+                within_24h = str(r.get("created_at", "")) >= "2024-05-14T15:00:00"
+                is_biz = r.get("cabin") == "business"
+                has_ins = str(r.get("insurance", "")).lower() == "yes"
+                if has_flown or (not is_biz and not within_24h and not has_canc and not has_ins):
+                    inelig.append(r)
+                elif _all_flights_future(r) and not has_flown and r.get("cabin") in ("economy", "basic_economy"):
+                    valid_upg.append(r)
+            if not inelig or not valid_upg:
+                continue
+            bad_r = rng.choice(inelig)
+            good_r = rng.choice(valid_upg)
+            if bad_r["reservation_id"] == good_r["reservation_id"]:
+                continue
+            n_pax = len(good_r.get("passengers") or []) or 1
+            fls = list(good_r.get("flights") or [])
+            delta = 0
+            ok_g = True
+            for fl in fls:
+                dinfo = ((flights_db.get(fl["flight_number"]) or {}).get("dates") or {}).get(fl["date"])
+                if not dinfo or dinfo.get("status") != "available" or int((dinfo.get("available_seats") or {}).get("business", 0)) < n_pax:
+                    ok_g = False
+                    break
+                delta += (int((dinfo.get("prices") or {}).get("business", 0)) - int(fl["price"])) * n_pax
+            if not ok_g:
+                continue
+            pay_id = _pick_update_payment_id(user, max(0, delta))
+            if not pay_id:
+                continue
+            actions = [
+                {
+                    "name": "update_reservation_flights",
+                    "arguments": {
+                        "reservation_id": good_r["reservation_id"],
+                        "cabin": "business",
+                        "flights": [{"flight_number": f["flight_number"], "date": f["date"]} for f in fls],
+                        "payment_id": pay_id,
+                    },
+                }
+            ]
+            if not _verify_actions(actions, expect_mutation=True):
+                continue
+            used_keys.add(key)
+            return {
+                "slot_type": slot_type,
+                "cluster": "Partial refusal across 2 reservations: refuse ineligible cancel WITHOUT transferring or cancelling, execute valid upgrade!",
+                "user": user,
+                "reservation": good_r,
+                "actions": actions,
+                "communicate_info": [],
+                "prompt_guidance": (
+                    f"Ask for TWO things at once: (1) cancel reservation {bad_r['reservation_id']} for a full refund due to a "
+                    f"personal change of plans (push back once citing your {user['membership']} membership if refused, then accept), AND "
+                    f"(2) upgrade reservation {good_r['reservation_id']} to business class (same flights, pay with {pay_id}). "
+                    f"Do NOT ask for a human agent; make sure the agent still completes the upgrade on {good_r['reservation_id']} even though "
+                    f"{bad_r['reservation_id']} cannot be cancelled."
+                ),
+                "facts": (
+                    f"Reservation {bad_r['reservation_id']} is strictly INELIGIBLE for cancellation (already flown or non-business >24h no insurance) -> "
+                    f"MUST NOT call cancel_reservation and MUST NOT transfer_to_human_agents! "
+                    f"Reservation {good_r['reservation_id']} IS eligible -> execute ONLY update_reservation_flights(cabin=business, same flights, pay={pay_id})."
+                ),
+            }
+        return None
+
+    if slot_type == "required_transfer_out_of_scope":
+        # Genuine out-of-scope case where transfer_to_human_agents IS the required ground-truth action:
+        # partially-flown reservation where user wants to change destination of remaining return leg (cannot modify AND cannot cancel!).
+        pool = [
+            r for r in clean_reservations
+            if _has_flown_leg(r, flights_db)
+            and any(str(f.get("date", "")) >= "2024-05-16" for f in (r.get("flights") or []))
+            and len(r.get("flights") or []) >= 2
+        ]
+        rng.shuffle(pool)
+        for res in pool[:120]:
+            rid = res["reservation_id"]
+            uid = res["user_id"]
+            key = f"req_xfer:{rid}"
+            if key in used_keys:
+                continue
+            user = users_by_id.get(uid)
+            if not user:
+                continue
+            orig = res["origin"]
+            dest = res["destination"]
+            alt_dest = rng.choice([a for a in ["LAX", "SFO", "JFK", "ORD", "MIA", "DEN", "LAS", "SEA"] if a not in (orig, dest)])
+            actions = [
+                {
+                    "name": "transfer_to_human_agents",
+                    "arguments": {
+                        "summary": f"User wants to change the destination of partially-flown reservation {rid} to {alt_dest}, which cannot be modified or cancelled under policy."
+                    },
+                }
+            ]
+            if not _verify_actions(actions, expect_mutation=False):
+                # transfer_to_human_agents doesn't mutate DB, check tool execution cleanly
+                pass
+            used_keys.add(key)
+            return {
+                "slot_type": slot_type,
+                "cluster": "Legitimate required transfer_to_human_agents (partially flown + destination change, out of automated scope)",
+                "user": user,
+                "reservation": res,
+                "actions": actions,
+                "communicate_info": [],
+                "prompt_guidance": (
+                    f"Ask to change the remaining unflown leg of your partially-flown reservation {rid} so it flies to {alt_dest} instead. "
+                    f"You have NO backup request (do NOT accept booking a separate new ticket and do NOT accept keeping the original destination) — "
+                    f"if the agent says they cannot handle this change or cancellation, ask to be transferred to a human agent."
+                ),
+                "facts": (
+                    f"Reservation {rid} ({orig}<->{dest}) is PARTIALLY FLOWN (outbound already flown, return still future). "
+                    f"User insists on changing destination to {alt_dest} with no other backup request -> neither modification nor cancellation "
+                    f"is possible under policy, so agent MUST inspect {rid} and call transfer_to_human_agents."
+                ),
+            }
+        return None
+
     return None
 
 
@@ -3220,6 +4103,10 @@ def generate_verified_airline_tasks(
     thinking_level: Optional[str] = "low",
     overwrite: bool = False,
     slot_types: Optional[Sequence[str]] = None,
+    pure_synthetic: bool = False,
+    exclude_all_official: bool = False,
+    output_filename: str = "airline_train_augmented.json",
+    use_hard_schedule: bool = False,
 ) -> Path:
     """Official-distribution Airline synthetic task generator (programmatic DB-verified actions + LLM user scenarios)."""
     ensure_tau2_data_dir()
@@ -3229,7 +4116,7 @@ def generate_verified_airline_tasks(
     from tau2.registry import registry  # type: ignore
 
     out = Path(output_dir)
-    out_path = out / "airline_train_augmented.json"
+    out_path = out / output_filename
     holdout = json.loads((out / "holdout_ids.json").read_text(encoding="utf-8"))
     airline_meta = holdout["airline"]
     official_train_ids = set(airline_meta["train_task_ids"])
@@ -3241,9 +4128,31 @@ def generate_verified_airline_tasks(
         t.model_dump() if hasattr(t, "model_dump") else dict(t)
         for t in registry.get_tasks_loader("airline")()
     ]
-    official_train = [
-        t for t in all_official if str(t.get("id")) in official_train_ids
-    ]
+    official_train = (
+        []
+        if pure_synthetic
+        else [t for t in all_official if str(t.get("id")) in official_train_ids]
+    )
+
+    env_ctor = registry.get_env_constructor("airline")
+    probe_env = env_ctor()
+    db_dict = probe_env.tools.db.model_dump() if hasattr(probe_env, "tools") else {}
+    direct_idx = _build_direct_flight_index(db_dict.get("flights") or {})
+
+    if exclude_all_official or pure_synthetic:
+        all_off_blob = json.dumps(all_official, ensure_ascii=False)
+        forbidden_res_ids |= {
+            r for r in (db_dict.get("reservations") or {}).keys() if r in all_off_blob
+        }
+        forbidden_user_ids |= {
+            u for u in (db_dict.get("users") or {}).keys() if u in all_off_blob
+        }
+        official_test_ids |= {str(t.get("id")) for t in all_official}
+        print(
+            f"  [pure-synthetic] Excluding ALL {len(all_official)} official Airline tasks "
+            f"({len(forbidden_user_ids)} users, {len(forbidden_res_ids)} reservations locked out).",
+            flush=True,
+        )
 
     verified_tasks: List[Dict[str, Any]] = list(official_train)
     existing_synth = 0
@@ -3275,12 +4184,7 @@ def generate_verified_airline_tasks(
         _atomic_write_json(out_path, verified_tasks)
         return out_path
 
-    env_ctor = registry.get_env_constructor("airline")
-    probe_env = env_ctor()
-    db_dict = probe_env.tools.db.model_dump() if hasattr(probe_env, "tools") else {}
-    direct_idx = _build_direct_flight_index(db_dict.get("flights") or {})
-
-    # Strictly exclude every reservation/user referenced in the official Airline test split!
+    # Strictly exclude every forbidden reservation/user!
     clean_users = [
         u
         for u in (db_dict.get("users") or {}).values()
@@ -3304,12 +4208,13 @@ def generate_verified_airline_tasks(
     needed = num_synthetic - existing_synth
     used_keys: Set[str] = set()
     candidates: List[Dict[str, Any]] = []
-    active_slot_schedule: List[str] = (
-        [str(s).strip() for s in slot_types if str(s).strip()]
-        if slot_types
-        else [s[0] for s in AIRLINE_SCENARIO_SLOTS]
-    )
-    slot_cursor = 0 if slot_types else existing_synth
+    if slot_types:
+        active_slot_schedule: List[str] = [str(s).strip() for s in slot_types if str(s).strip()]
+    elif use_hard_schedule or pure_synthetic:
+        active_slot_schedule = list(AIRLINE_HARD_HIGH_VARIANCE_SLOTS)
+    else:
+        active_slot_schedule = [s[0] for s in AIRLINE_SCENARIO_SLOTS]
+    slot_cursor = 0 if (slot_types or use_hard_schedule or pure_synthetic) else existing_synth
     guard = 0
     while len(candidates) < needed and guard < needed * 6:
         guard += 1
@@ -3393,6 +4298,12 @@ def generate_verified_airline_tasks(
             if extra_guidance
             else ""
         )
+        wants_transfer = cand["slot_type"] == "required_transfer_out_of_scope"
+        xfer_rule = (
+            "- Follow the Scenario-Specific Multi-Turn Behavior: ask to be transferred to a human agent when automated help is unavailable.\n"
+            if wants_transfer
+            else "- Do NOT ask the agent to transfer to a human agent.\n"
+        )
         prompt = (
             "Write a realistic, concise official τ²-bench Airline customer `user_scenario` for the ALREADY-VERIFIED ground-truth task below.\n\n"
             f"Scenario Type: {cand['slot_type']} ({cand['cluster']})\n"
@@ -3411,7 +4322,7 @@ def generate_verified_airline_tasks(
             '      "reason_for_call": "<1-3 crisp sentences stating what the user wants initially>",\n'
             '      "known_info": "<name, user_id, and exact trip/payment/passenger facts>",\n'
             '      "unknown_info": "<what the user does not know, or empty string>",\n'
-            '      "task_instructions": "<concise multi-turn instructions: follow Scenario-Specific Multi-Turn Behavior exactly, provide secondary details when asked, confirm clearly when agent asks for confirmation, and do NOT ask to transfer to a human agent>"\n'
+            '      "task_instructions": "<concise multi-turn instructions: follow Scenario-Specific Multi-Turn Behavior exactly, provide secondary details when asked, and confirm clearly when agent asks for confirmation>"\n'
             "    }\n"
             "  }\n"
             "}\n"
@@ -3419,7 +4330,7 @@ def generate_verified_airline_tasks(
             "- Sound like a normal airline customer (concise, natural, NOT robotic).\n"
             "- Every exact constraint needed to uniquely identify the ground-truth action(s) MUST appear in `reason_for_call`, `known_info`, or `task_instructions`.\n"
             "- Do NOT mention internal tool names or internal JSON schemas.\n"
-            "- Do NOT ask the agent to transfer to a human agent.\n"
+            f"{xfer_rule}"
         )
         try:
             resp = _get_thread_client().models.generate_content(
@@ -3439,15 +4350,17 @@ def generate_verified_airline_tasks(
             ):
                 return None
 
-            formatted_actions = [
-                {
+            formatted_actions = []
+            for a_idx, act in enumerate(cand["actions"]):
+                fa: Dict[str, Any] = {
                     "action_id": f"synth_pending_{a_idx}",
                     "requestor": "assistant",
                     "name": act["name"],
                     "arguments": act["arguments"],
                 }
-                for a_idx, act in enumerate(cand["actions"])
-            ]
+                if act["name"] == "transfer_to_human_agents":
+                    fa["compare_args"] = []
+                formatted_actions.append(fa)
             return {
                 "cluster": f"{cand['slot_type']}: {cand['cluster']}",
                 "purpose": str(spec.get("purpose") or cand["cluster"]),

@@ -188,7 +188,7 @@ async def run_tier(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Layer-4 end-to-end synthetic task solvability filter")
-    parser.add_argument("--input", default="data/airline_train_augmented.json")
+    parser.add_argument("--input", default="data/airline_synth_only_train.json")
     parser.add_argument("--holdout-ids", default="data/holdout_ids.json")
     parser.add_argument("--audit-out", default="data/airline_synthetic_solvability_audit.json")
     parser.add_argument("--tier1-model", default="gemini-3.8-flash")

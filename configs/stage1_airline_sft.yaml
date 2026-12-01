@@ -1,0 +1,41 @@
+# Step 1: Cold-Start Verified SFT on 542 execution-verified pure-synthetic Neon trajectories
+# Trains Rank-64 LoRA on Qwen/Qwen3.5-9B, saves compact adapter to Drive, and merges into
+# local SSD (/content/sft_merged_qwen35_9b) so Step 2 GRPO anchors kl_ref to the post-SFT policy.
+
+stage_name: stage1_qwen35_9b_sft
+domain: airline
+
+base_model_id: Qwen/Qwen3.5-9B
+dtype: bfloat16
+max_seq_len: 24576
+
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+think_token_weight: 0.45
+strip_think_headers: true
+
+epochs: 2
+grad_accum_steps: 4
+val_size: 24
+lr: 1.5e-5
+min_lr_ratio: 0.10
+warmup_ratio: 0.08
+weight_decay: 0.01
+max_grad_norm: 1.0
+chunk_size: 512
+seed: 42
+
+sft_data_path: /content/drive/MyDrive/tau2_opd/data/airline_sft_trajectories.jsonl
+holdout_ids_path: /content/drive/MyDrive/tau2_opd/data/holdout_ids.json
+output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_sft
+merged_output_dir: /content/sft_merged_qwen35_9b

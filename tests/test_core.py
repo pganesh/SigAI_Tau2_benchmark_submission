@@ -557,144 +557,269 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertIn("Airplane Mode is ON", seen_agent_msgs[1][-1]["content"])
         self.assertEqual(ep.reward, 1.0)
 
-    def test_v2_yaml_configs_load_and_validate(self) -> None:
+    def test_v6_yaml_configs_load_and_validate(self) -> None:
+        import yaml
         from tau2_opd.config import load_config
 
         root = Path(__file__).resolve().parents[1]
-        c1 = load_config(root / "configs" / "stage1_airline.yaml")
-        c1_v5 = load_config(root / "configs" / "stage1_airline_v5_warmstart.yaml")
-        c1_warm = load_config(root / "configs" / "stage1_airline_v4_warmstart.yaml")
-        c1_v3 = load_config(root / "configs" / "stage1_airline_v3_frozen.yaml")
+        sft_raw = yaml.safe_load((root / "configs" / "stage1_airline_sft.yaml").read_text(encoding="utf-8"))
+        c1 = load_config(root / "configs" / "stage1_airline_grpo.yaml")
         c2 = load_config(root / "configs" / "stage2_telecom_replay.yaml")
-        # From-scratch v5 config
+
+        # Step 1 Cold-Start Verified SFT config
+        self.assertEqual(sft_raw["base_model_id"], "Qwen/Qwen3.5-9B")
+        self.assertEqual(sft_raw["lora_r"], 64)
+        self.assertEqual(sft_raw["lora_alpha"], 128)
+        self.assertAlmostEqual(sft_raw["think_token_weight"], 0.45)
+        self.assertTrue(sft_raw["strip_think_headers"])
+        self.assertEqual(sft_raw["epochs"], 2)
+        self.assertIn("airline_sft_trajectories.jsonl", sft_raw["sft_data_path"])
+        self.assertEqual(sft_raw["merged_output_dir"], "/content/sft_merged_qwen35_9b")
+
+        # Step 2 High-Signal Shaped G=8 Dr.GRPO config (kl_ref anchored to post-SFT merged weights!)
+        self.assertEqual(c1.model.base_model_id, "/content/sft_merged_qwen35_9b")
+        self.assertIsNone(c1.checkpoint.init_adapter_path)
         self.assertEqual(c1.model.lora_r, 32)
         self.assertEqual(c1.model.lora_alpha, 64)
         self.assertEqual(c1.model.max_think_tokens_per_turn, 1280)
         self.assertEqual(c1.model.max_seq_len, 24576)
+        self.assertEqual(c1.rollout.tasks_per_step, 4)
+        self.assertEqual(c1.rollout.group_size, 8)
         self.assertEqual(c1.rollout.max_new_tokens_per_turn, 2048)
         self.assertEqual(c1.user_sim.train_model, "gemini-3.8-flash")
-        self.assertEqual(c1.critic.max_output_tokens, 4096)
         self.assertEqual(c1.loss.opsd_weight, 0.0)
         self.assertEqual(c1.loss.grpo_weight, 2.0)
         self.assertAlmostEqual(c1.loss.positive_sft_weight, 0.05)
-        self.assertEqual(c1.loss.correction_sft_weight, 0.0)
-        self.assertAlmostEqual(c1.loss.correction_think_weight, 0.0)
         self.assertTrue(c1.loss.hint_distill_enabled)
         self.assertEqual(c1.loss.hint_rollouts_per_task, 4)
-        self.assertAlmostEqual(c1.loss.hint_sft_weight, 0.25)
+        self.assertAlmostEqual(c1.loss.hint_sft_weight, 0.20)
         self.assertAlmostEqual(c1.loss.kl_ref_weight, 0.025)
-        self.assertAlmostEqual(c1.loss.kl_target, 0.065)
+        self.assertAlmostEqual(c1.loss.kl_target, 0.05)
         self.assertTrue(c1.loss.sft_first_epoch_only)
-        self.assertAlmostEqual(c1.optim.lr, 3.0e-5)
-        self.assertAlmostEqual(c1.optim.min_lr_ratio, 0.20)
-        self.assertFalse(c1.optim.use_8bit_adam)
-        self.assertEqual(c1.optim.total_steps, 60)
-        self.assertEqual(c1.optim.ppo_epochs, 2)
-        self.assertAlmostEqual(c1.data.official_task_ratio, 0.30)
-        self.assertEqual(c1.data.min_nonmut_per_batch, 2)
-        self.assertIsNone(c1.checkpoint.init_adapter_path)
-        self.assertEqual(c1.data.dev_probe_num_tasks, 8)
-        self.assertEqual(c1.data.dev_probe_synth_tasks, 8)
-        self.assertEqual(c1.data.dev_probe_trials, 4)
-        self.assertEqual(c1.data.best_ckpt_min_step, 10)
-        self.assertTrue(c1.data.adaptive_task_sampling)
-        self.assertTrue(c1.loss.normalize_by_active_tokens)
         self.assertTrue(c1.loss.skip_all_pass_groups)
-        # Warm-start v5 config (+35 steps from v4 airline_frozen)
-        self.assertEqual(c1_v5.optim.total_steps, 35)
-        self.assertEqual(c1_v5.optim.ppo_epochs, 2)
-        self.assertAlmostEqual(c1_v5.optim.lr, 2.5e-5)
-        self.assertAlmostEqual(c1_v5.loss.kl_ref_weight, 0.025)
-        self.assertAlmostEqual(c1_v5.loss.kl_target, 0.065)
-        self.assertTrue(c1_v5.loss.sft_first_epoch_only)
-        self.assertEqual(c1_v5.data.min_nonmut_per_batch, 2)
-        self.assertIn("stage1_airline_v4/airline_frozen", str(c1_v5.checkpoint.init_adapter_path))
-        self.assertEqual(c1_v5.checkpoint.seed, 202)
-        # Preserved v4 warm-start config
-        self.assertEqual(c1_warm.optim.total_steps, 50)
-        self.assertEqual(c1_warm.optim.ppo_epochs, 3)
-        self.assertAlmostEqual(c1_warm.optim.min_lr_ratio, 0.25)
-        self.assertEqual(c1_warm.loss.kl_ref_weight, 0.01)
-        self.assertIn("stage1_airline_v3/airline_frozen", str(c1_warm.checkpoint.init_adapter_path))
-        self.assertEqual(c1_warm.checkpoint.seed, 101)
-        # Frozen v3 snapshot config preserved
-        self.assertEqual(c1_v3.optim.total_steps, 25)
-        self.assertAlmostEqual(c1_v3.optim.lr, 3.5e-5)
-        self.assertEqual(c1_v3.loss.kl_ref_weight, 0.04)
+        self.assertTrue(c1.loss.shaping_enabled)
+        self.assertAlmostEqual(c1.optim.lr, 1.5e-5)
+        self.assertFalse(c1.optim.use_8bit_adam)
+        self.assertEqual(c1.optim.total_steps, 20)
+        self.assertEqual(c1.optim.ppo_epochs, 2)
+        self.assertAlmostEqual(c1.data.official_task_ratio, 0.0)
+        self.assertEqual(c1.data.dev_probe_num_tasks, 0)
+        self.assertEqual(c1.data.dev_probe_synth_tasks, 16)
+        self.assertEqual(c1.data.dev_probe_trials, 4)
+        self.assertEqual(c1.data.min_nonmut_per_batch, 1)
+        self.assertIn("airline_synth_only_train.json", c1.data.train_tasks_path)
+
+        # Stage 2 Telecom continual replay config
+        self.assertEqual(c2.model.base_model_id, "/content/sft_merged_qwen35_9b")
         self.assertEqual(c2.model.max_think_tokens_per_turn, 1280)
         self.assertEqual(c2.model.max_seq_len, 24576)
-        self.assertEqual(c2.loss.positive_sft_weight, 0.15)
         self.assertTrue(c2.replay.enabled)
+        self.assertIn("airline_synth_only_train.json", str(c2.replay.replay_tasks_path))
         self.assertEqual(c1.user_sim.max_turns, 24)
         self.assertEqual(c2.user_sim.max_turns, 16)
 
-    def test_critique_and_correct_turn_masking(self) -> None:
-        from tau2_opd.masking import build_corrected_turn_trajectory
+    def test_sft_trajectory_header_strip_and_token_weighting(self) -> None:
+        from tau2_opd.masking import build_sft_trajectory, strip_decorative_think_headers
 
-        raw = """```json
-        {
-          "first_error_turn": 1,
-          "violated_rules": ["Basic Economy cannot be modified"],
-          "error_summary": "Offered to change a Basic Economy flight.",
-          "recommended_action": "Politely explain Basic Economy flights cannot be modified.",
-          "corrected_turn": "<think>This reservation is Basic Economy, so changes are not allowed.</think>\\nI'm sorry, Basic Economy reservations cannot be modified."
-        }
-        ```"""
-        res = parse_critique_json(raw, model_used="gemini-4-neon")
-        self.assertEqual(res.first_error_turn, 1)
-        self.assertIn("Basic Economy reservations cannot be modified", res.corrected_turn)
+        raw_asst = (
+            "<think>\n**Analyzing Policy for Basic Economy**\n\n"
+            "Basic Economy cannot modify flights, only upgrade cabin.\n\n"
+            "**Next Tool Call**\n\nLet's inspect the reservation.\n</think>\n"
+            '<tool_call>{"name": "get_reservation_details", "arguments": {"reservation_id": "ABC123"}}</tool_call>'
+        )
+        cleaned = strip_decorative_think_headers(raw_asst)
+        self.assertNotIn("**Analyzing Policy for Basic Economy**", cleaned)
+        self.assertNotIn("**Next Tool Call**", cleaned)
+        self.assertIn("Basic Economy cannot modify flights", cleaned)
+        self.assertIn('"reservation_id": "ABC123"', cleaned)
+
+        # Visible reply bold formatting after </think> is NEVER stripped
+        reply_with_bold = "<think>\n**Plan**\n\nTell user.\n</think>\n**Important:** Basic Economy cannot be changed."
+        cleaned_reply = strip_decorative_think_headers(reply_with_bold)
+        self.assertNotIn("**Plan**", cleaned_reply)
+        self.assertIn("**Important:** Basic Economy cannot be changed.", cleaned_reply)
 
         turns = [
             ChatTurn(role="system", content="Airline policy."),
             ChatTurn(role="user", content="Change my reservation ABC123."),
-            ChatTurn(role="assistant", content='<think>Look it up.</think>\n<tool_call>{"name": "get_reservation_details", "arguments": {"reservation_id": "ABC123"}}</tool_call>'),
+            ChatTurn(role="assistant", content=raw_asst),
             ChatTurn(role="tool", content='{"cabin": "basic_economy"}'),
-            ChatTurn(role="assistant", content="<think>Sure!</think>\nI will change your flight right now!"),
-            ChatTurn(role="user", content="Great!"),
+            ChatTurn(role="assistant", content=reply_with_bold),
         ]
         tok = ByteTokenizer()
-        # Default soft think_token_weight=0.15: prefix has weight 0.0, <think> has 0.15, action has 1.0
-        corr_soft = build_corrected_turn_trajectory(
+        traj = build_sft_trajectory(
             turns=turns,
-            first_error_turn=1,
-            corrected_turn_text=res.corrected_turn,
             tokenizer=tok,
             max_seq_len=4096,
-            think_token_weight=0.15,
+            think_token_weight=0.45,
+            strip_think_headers=True,
         )
-        self.assertIsNotNone(corr_soft)
-        assert corr_soft is not None and corr_soft.token_weights is not None
-        soft_think_text = tok.decode(
-            [tid for tid, w in zip(corr_soft.input_ids, corr_soft.token_weights) if abs(w - 0.15) < 1e-6]
+        self.assertIsNotNone(traj)
+        assert traj is not None and traj.token_weights is not None
+        think_text = tok.decode(
+            [tid for tid, w in zip(traj.input_ids, traj.token_weights) if abs(w - 0.45) < 1e-6]
         )
-        full_action_text = tok.decode(
-            [tid for tid, w in zip(corr_soft.input_ids, corr_soft.token_weights) if abs(w - 1.0) < 1e-6]
+        action_text = tok.decode(
+            [tid for tid, w in zip(traj.input_ids, traj.token_weights) if abs(w - 1.0) < 1e-6]
         )
-        self.assertIn("This reservation is Basic Economy", soft_think_text)
-        self.assertIn("Basic Economy reservations cannot be modified", full_action_text)
-        self.assertNotIn("get_reservation_details", soft_think_text + full_action_text)
+        zero_text = tok.decode(
+            [tid for tid, w in zip(traj.input_ids, traj.token_weights) if w == 0.0]
+        )
+        self.assertIn("Basic Economy cannot modify flights", think_text)
+        self.assertNotIn("**Analyzing Policy", think_text)
+        self.assertIn("get_reservation_details", action_text)
+        self.assertIn("**Important:** Basic Economy cannot be changed.", action_text)
+        self.assertIn("Airline policy.", zero_text)
+        self.assertIn("Change my reservation ABC123.", zero_text)
+        self.assertNotIn("Airline policy.", think_text + action_text)
+        self.assertNotIn("Change my reservation ABC123.", think_text + action_text)
 
-        # Also verify think_token_weight=0.0 masks <think> completely to 0
-        corr = build_corrected_turn_trajectory(
-            turns=turns,
-            first_error_turn=1,
-            corrected_turn_text=res.corrected_turn,
-            tokenizer=tok,
-            max_seq_len=4096,
-            think_token_weight=0.0,
+    def test_qwen35_multimodal_backbone_and_vision_freeze(self) -> None:
+        from types import SimpleNamespace
+        from tau2_opd.losses import (
+            _resolve_lm_head,
+            _resolve_transformer_backbone,
+            assert_no_vision_trainable_params,
+            freeze_vision_modules,
         )
-        self.assertIsNotNone(corr)
-        assert corr is not None
-        full_text = tok.decode(corr.input_ids)
-        masked_text = tok.decode([tid for tid, m in zip(corr.input_ids, corr.assistant_mask) if m == 1])
-        self.assertIn("get_reservation_details", full_text)
-        self.assertNotIn("get_reservation_details", masked_text)
-        self.assertNotIn("I will change your flight right now!", full_text)
-        self.assertIn("This reservation is Basic Economy", full_text)
-        self.assertNotIn("This reservation is Basic Economy", masked_text)
-        self.assertNotIn("</think>", masked_text)
-        self.assertIn("Basic Economy reservations cannot be modified", masked_text)
-        self.assertNotIn("Great!", full_text)
+
+        class _DummyParam:
+            def __init__(self, requires_grad: bool = True) -> None:
+                self.requires_grad = requires_grad
+
+        class _MockQwen35:
+            def __init__(self) -> None:
+                self.text_backbone = SimpleNamespace(tag="qwen3_5_text_model")
+                self.model = SimpleNamespace(
+                    language_model=self.text_backbone,
+                    visual=SimpleNamespace(tag="vision_encoder"),
+                )
+                self.lm_head = SimpleNamespace(tag="qwen3_5_lm_head")
+                self._params = {
+                    "model.visual.blocks.0.attn.qkv.weight": _DummyParam(True),
+                    "model.visual.merger.mlp.0.weight": _DummyParam(True),
+                    "model.language_model.layers.0.mlp.gate_proj.lora_A.weight": _DummyParam(True),
+                    "lm_head.weight": _DummyParam(False),
+                }
+
+            def named_parameters(self):
+                return self._params.items()
+
+        raw_m = _MockQwen35()
+        peft_m = SimpleNamespace(base_model=SimpleNamespace(model=raw_m))
+
+        self.assertIs(_resolve_transformer_backbone(raw_m), raw_m.text_backbone)
+        self.assertIs(_resolve_transformer_backbone(peft_m), raw_m.text_backbone)
+        self.assertIs(_resolve_lm_head(raw_m), raw_m.lm_head)
+        self.assertIs(_resolve_lm_head(peft_m), raw_m.lm_head)
+
+        # Before freeze: trainable vision params must trigger guard
+        with self.assertRaises(RuntimeError):
+            assert_no_vision_trainable_params(raw_m)
+        n_frozen = freeze_vision_modules(raw_m)
+        self.assertEqual(n_frozen, 2)
+        # Text LoRA param stays trainable while vision params are frozen
+        self.assertTrue(raw_m._params["model.language_model.layers.0.mlp.gate_proj.lora_A.weight"].requires_grad)
+        assert_no_vision_trainable_params(raw_m)
+
+    def test_deterministic_verifier_shaping_penalties(self) -> None:
+        from tau2_opd.env_wrapper import EpisodeResult
+        from tau2_opd.losses import compute_shaped_episode_reward
+
+        # 1. Clean pass -> untouched 1.0
+        ep_ok = EpisodeResult(
+            task_id="t1", domain="airline", reward=1.0, policy_text="",
+            expected_actions=[{"name": "cancel_reservation", "arguments": {"reservation_id": "R1"}}],
+            eval_details={"executed_actions": [{"name": "cancel_reservation", "arguments": {"reservation_id": "R1"}}]},
+            turns=[ChatTurn(role="assistant", content="<think>ok</think>\nDone.", forced_close_think=False)],
+        )
+        self.assertEqual(compute_shaped_episode_reward(ep_ok), (1.0, []))
+
+        # 2. Dropped round-trip leg (-0.50) + runaway think (-0.30) = -0.80
+        ep_rt = EpisodeResult(
+            task_id="t2", domain="airline", reward=0.0, policy_text="",
+            expected_actions=[{
+                "name": "update_reservation_flights",
+                "arguments": {"reservation_id": "R1", "flights": [{"flight_number": "H1"}, {"flight_number": "H2"}]},
+            }],
+            eval_details={"executed_actions": [{
+                "name": "update_reservation_flights",
+                "arguments": {"reservation_id": "R1", "flights": [{"flight_number": "H1"}]},
+            }]},
+            turns=[ChatTurn(role="assistant", content="<think>long</think>\nDone.", forced_close_think=True)],
+        )
+        rew_rt, pens_rt = compute_shaped_episode_reward(ep_rt)
+        self.assertAlmostEqual(rew_rt, -0.80, places=5)
+        self.assertEqual(pens_rt, ["dropped_roundtrip_legs", "runaway_think"])
+
+        # 3. Spurious send_certificate on refusal (-0.50) + placeholder arg (-0.20) = -0.70
+        ep_cert = EpisodeResult(
+            task_id="t3", domain="airline", reward=0.0, policy_text="",
+            expected_actions=[],
+            eval_details={"executed_actions": [{
+                "name": "send_certificate",
+                "arguments": {"user_id": "<user_id>", "amount": 100},
+            }]},
+            turns=[ChatTurn(role="assistant", content="<think>cert</think>\nSent.")],
+        )
+        rew_cert, pens_cert = compute_shaped_episode_reward(ep_cert)
+        self.assertAlmostEqual(rew_cert, -0.70, places=5)
+        self.assertEqual(pens_cert, ["spurious_send_certificate", "placeholder_args"])
+
+        # 4. Passing rollout with forced_close_think gets mild -0.30 -> 0.70 (still prefers clean 1.0!)
+        ep_pass_ft = EpisodeResult(
+            task_id="t4", domain="airline", reward=1.0, policy_text="",
+            expected_actions=[],
+            eval_details={"executed_actions": []},
+            turns=[ChatTurn(role="assistant", content="<think>x</think>\nRefused.", forced_close_think=True)],
+        )
+        rew_pft, pens_pft = compute_shaped_episode_reward(ep_pass_ft)
+        self.assertAlmostEqual(rew_pft, 0.70, places=5)
+        self.assertEqual(pens_pft, ["runaway_think"])
+
+    def test_sft_record_loader_filters_failures_and_guards_leakage(self) -> None:
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "train_sft.py"
+        spec = importlib.util.spec_from_file_location("train_sft_mod", script_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            holdout = tp / "holdout.json"
+            holdout.write_text(json.dumps({"airline": {"test_task_ids": ["99"]}}), encoding="utf-8")
+            sft_p = tp / "sft.jsonl"
+            rows = []
+            for i in range(10):
+                rows.append({
+                    "task_id": f"synth_airline_{i:04d}",
+                    "reward": 1.0,
+                    "turns": [{"role": "system", "content": "sys"}, {"role": "assistant", "content": "ok"}],
+                })
+            # Failing trajectory must be filtered out automatically
+            rows.append({
+                "task_id": "synth_airline_fail",
+                "reward": 0.0,
+                "turns": [{"role": "system", "content": "sys"}, {"role": "assistant", "content": "bad"}],
+            })
+            sft_p.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+            tr, va = mod.load_and_split_sft_records(sft_p, holdout, domain="airline", val_size=3, seed=42)
+            self.assertEqual(len(tr) + len(va), 10)
+            self.assertEqual(len(va), 3)
+            self.assertEqual({r["task_id"] for r in tr} & {r["task_id"] for r in va}, set())
+
+            # Holdout collision must raise loudly
+            rows.append({
+                "task_id": "99",
+                "reward": 1.0,
+                "turns": [{"role": "system", "content": "sys"}, {"role": "assistant", "content": "leak"}],
+            })
+            sft_p.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                mod.load_and_split_sft_records(sft_p, holdout, domain="airline", val_size=3, seed=42)
 
     def test_dapo_loss_positive_sft_and_active_token_norm(self) -> None:
         try:
@@ -865,17 +990,13 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
 
     def test_official_only_sampling_and_disjoint_dev_split(self) -> None:
         from tau2_opd.config import CheckpointConfig, DataConfig, TrainConfig, load_config
-        from tau2_opd.trainer import SingleGPUContinualTrainer
+        from tau2_opd.trainer import SingleGPUContinualTrainer, task_has_mutating_action
 
-        # Both stage1 configs load cleanly with hint_distill_enabled=True & zero off-policy correction SFT
-        for cfg_name in ("stage1_airline.yaml", "stage1_airline_sanity5.yaml"):
-            cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / cfg_name)
-            self.assertGreater(cfg.data.official_task_ratio, 0.0)
-            self.assertLessEqual(cfg.data.official_task_ratio, 0.5)
-            self.assertTrue(cfg.loss.hint_distill_enabled)
-            self.assertEqual(cfg.loss.correction_sft_weight, 0.0)
-            self.assertEqual(cfg.data.dev_probe_num_tasks, 8)
-            self.assertEqual(cfg.data.dev_probe_temperature, 0.2)
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "stage1_airline_grpo.yaml")
+        self.assertEqual(cfg.data.official_task_ratio, 0.0)
+        self.assertTrue(cfg.loss.hint_distill_enabled)
+        self.assertEqual(cfg.data.dev_probe_synth_tasks, 16)
+        self.assertEqual(cfg.data.dev_probe_temperature, 0.2)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
@@ -883,6 +1004,39 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
             holdout.write_text(
                 json.dumps({"airline": {"test_task_ids": ["99"]}}), encoding="utf-8"
             )
+            # Test pure-synthetic stratified dev split (16 tasks -> 10 mut + 6 non-mut)
+            synth_tasks = [
+                {
+                    "id": f"synth_airline_{i:04d}",
+                    "evaluation_criteria": {
+                        "actions": [{"name": "update_reservation_flights"}] if i < 24 else []
+                    },
+                }
+                for i in range(40)
+            ]
+            synth_p = tmp_p / "synth.json"
+            synth_p.write_text(json.dumps(synth_tasks), encoding="utf-8")
+            scfg = TrainConfig(
+                domain="airline",
+                data=DataConfig(
+                    train_tasks_path=str(synth_p),
+                    holdout_ids_path=str(holdout),
+                    official_task_ratio=0.0,
+                    dev_probe_num_tasks=0,
+                    dev_probe_synth_tasks=16,
+                ),
+                checkpoint=CheckpointConfig(output_dir=str(tmp_p / "out_synth")),
+            )
+            strainer = SingleGPUContinualTrainer(scfg)
+            self.assertEqual(len(strainer.dev_tasks), 16)
+            self.assertEqual(len(strainer.synthetic_tasks), 24)
+            n_nonmut_dev = sum(1 for t in strainer.dev_tasks if not task_has_mutating_action(t))
+            self.assertEqual(n_nonmut_dev, 6)
+            # Adaptive curriculum keeps 7/8 (87.5%) active at 1.50 and downweights 8/8 to 0.20
+            strainer.task_stats["synth_airline_0000"] = (7, 8)
+            strainer.task_stats["synth_airline_0001"] = (8, 8)
+            self.assertAlmostEqual(strainer._task_sampling_weight({"id": "synth_airline_0000"}), 1.50)
+            self.assertAlmostEqual(strainer._task_sampling_weight({"id": "synth_airline_0001"}), 0.20)
             tasks = [{"id": str(i)} for i in range(20)] + [
                 {"id": f"synth_airline_{i:04d}"} for i in range(30)
             ]
@@ -930,7 +1084,6 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
                 rollout=RolloutConfig(tasks_per_step=2, group_size=2),
                 loss=LossConfig(
                     opsd_weight=0.0,
-                    correction_sft_weight=0.0,
                     hint_distill_enabled=True,
                     hint_rollouts_per_task=3,
                     hint_sft_weight=0.18,
@@ -1287,7 +1440,6 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
                 rollout=RolloutConfig(tasks_per_step=2, group_size=2),
                 loss=LossConfig(
                     opsd_weight=0.0,
-                    correction_sft_weight=0.0,
                     hint_distill_enabled=True,
                     hint_rollouts_per_task=2,
                     hint_sft_weight=0.25,

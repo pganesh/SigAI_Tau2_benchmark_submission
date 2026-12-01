@@ -45,7 +45,8 @@ async def run_all(args: argparse.Namespace) -> None:
     vllm_mgr = VLLMRolloutManager(model_cfg, rollout_cfg)
     vllm_mgr.start()
 
-    checkpoints: Dict[str, Optional[str]] = {"Base Qwen3-14B": None}
+    base_label = args.base_label or f"Base {Path(args.base_model).name}"
+    checkpoints: Dict[str, Optional[str]] = {base_label: None}
     if args.stage1_adapter:
         checkpoints["Stage 1 (Airline)"] = args.stage1_adapter
     for spec in args.extra_adapter or []:
@@ -68,12 +69,13 @@ async def run_all(args: argparse.Namespace) -> None:
         transcripts_path.unlink()
 
     domains = [d.strip() for d in args.domains if d.strip()]
+    split_desc = "ALL official tasks" if args.eval_all_official else "official holdout"
     results: Dict[str, Dict[str, DomainMetrics]] = {}
     for name, adapter_path in checkpoints.items():
         results[name] = {}
         for domain in domains:
             print(
-                f"Evaluating [{name}] on official {domain} holdout (trials={args.trials}, user_sim={args.eval_user_sim})...",
+                f"Evaluating [{name}] on {domain} {split_desc} (trials={args.trials}, user_sim={args.eval_user_sim})...",
                 flush=True,
             )
             metrics = await evaluate_checkpoint_on_domain(
@@ -87,6 +89,7 @@ async def run_all(args: argparse.Namespace) -> None:
                 eval_mode=False,
                 label=name,
                 transcripts_path=transcripts_path,
+                eval_all_official=bool(args.eval_all_official),
             )
             results[name][domain] = metrics
             if args.output_json:
@@ -104,7 +107,13 @@ async def run_all(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-model", type=str, default="Qwen/Qwen3-14B")
+    parser.add_argument("--base-model", type=str, default="Qwen/Qwen3.5-9B")
+    parser.add_argument(
+        "--base-label",
+        type=str,
+        default=None,
+        help="Optional label for the adapter-free base model (defaults to 'Base <model_name>').",
+    )
     parser.add_argument("--stage1-adapter", type=str, default=None)
     parser.add_argument(
         "--extra-adapter",
@@ -117,6 +126,11 @@ def main() -> None:
         "--holdout-ids",
         type=str,
         default="/content/drive/MyDrive/tau2_opd/data/holdout_ids.json",
+    )
+    parser.add_argument(
+        "--eval-all-official",
+        action="store_true",
+        help="Evaluate ALL official tasks in each domain (e.g. all 50 Airline tasks) instead of only the 20-task holdout split.",
     )
     parser.add_argument("--eval-user-sim", type=str, default="gemini-3.8-flash")
     parser.add_argument("--domains", nargs="+", default=["airline", "telecom"])

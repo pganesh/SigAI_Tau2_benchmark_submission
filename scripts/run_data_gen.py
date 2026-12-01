@@ -67,6 +67,28 @@ def main() -> None:
         help="Optional comma-separated Airline slot_type list to target exclusively when appending synthetic tasks.",
     )
     parser.add_argument(
+        "--pure-synthetic",
+        action="store_true",
+        help="Generate 100% synthetic Airline tasks excluding ALL 50 official tasks/users/reservations.",
+    )
+    parser.add_argument(
+        "--hard-schedule",
+        action="store_true",
+        help="Use AIRLINE_HARD_HIGH_VARIANCE_SLOTS weighted heavily toward top failure modes & policy edge cases.",
+    )
+    parser.add_argument(
+        "--output-filename",
+        type=str,
+        default="airline_synth_only_train.json",
+        help="Output filename inside --output-dir for Airline tasks.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for deterministic Airline candidate sampling.",
+    )
+    parser.add_argument(
         "--skip-airline-synthetic",
         action="store_true",
         help="Lock holdouts and build Telecom split + official Airline train without Gemini API calls.",
@@ -110,10 +132,15 @@ def main() -> None:
         output_dir=args.output_dir,
         num_synthetic=num_synth,
         generator_model=args.generator_model,
+        seed=args.seed,
         concurrency=args.concurrency,
         thinking_level=args.thinking_level,
         overwrite=args.overwrite_airline_synthetic,
         slot_types=slot_filter,
+        pure_synthetic=args.pure_synthetic,
+        exclude_all_official=args.pure_synthetic,
+        output_filename=args.output_filename,
+        use_hard_schedule=args.hard_schedule,
     )
     print(f"  -> Wrote {airline_path}")
 
