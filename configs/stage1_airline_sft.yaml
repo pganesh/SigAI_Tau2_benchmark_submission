@@ -32,7 +32,7 @@ min_lr_ratio: 0.10
 warmup_ratio: 0.08
 weight_decay: 0.01
 max_grad_norm: 1.0
-chunk_size: 512
+chunk_size: 2048
 seed: 42
 
 sft_data_path: /content/drive/MyDrive/tau2_opd/data/airline_sft_trajectories.jsonl

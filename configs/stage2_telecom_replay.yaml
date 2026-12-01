@@ -41,10 +41,10 @@ rollout:
   temperature: 0.7
   top_p: 0.95
   max_new_tokens_per_turn: 2048
-  vllm_gpu_memory_utilization: 0.80
+  vllm_gpu_memory_utilization: 0.88
   vllm_sleep_level: 1
   enable_prefix_caching: true
-  max_batch_size: 32
+  max_batch_size: 64
   batch_wait_ms: 60
 
 loss:
@@ -65,7 +65,7 @@ loss:
   kl_min_weight: 0.01
   kl_max_weight: 0.10
   sft_first_epoch_only: true
-  chunk_size: 512
+  chunk_size: 2048
   skip_all_pass_groups: true
   shaping_enabled: true
 

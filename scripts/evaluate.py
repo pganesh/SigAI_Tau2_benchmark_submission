@@ -35,6 +35,8 @@ async def run_all(args: argparse.Namespace) -> None:
         temperature=0.2,
         top_p=0.95,
         max_new_tokens_per_turn=max(1408, args.max_think_tokens + 768),
+        vllm_gpu_memory_utilization=0.88,
+        max_batch_size=64,
     )
     user_sim_cfg = UserSimConfig(
         train_model=args.eval_user_sim,

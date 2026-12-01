@@ -40,15 +40,15 @@ user_sim:
   max_turns: 24
 
 rollout:
-  tasks_per_step: 4
+  tasks_per_step: 6
   group_size: 8
   temperature: 0.7
   top_p: 0.95
   max_new_tokens_per_turn: 2048
-  vllm_gpu_memory_utilization: 0.80
+  vllm_gpu_memory_utilization: 0.88
   vllm_sleep_level: 1
   enable_prefix_caching: true
-  max_batch_size: 32
+  max_batch_size: 64
   batch_wait_ms: 60
 
 loss:
@@ -69,7 +69,7 @@ loss:
   kl_min_weight: 0.01
   kl_max_weight: 0.10
   sft_first_epoch_only: true
-  chunk_size: 512
+  chunk_size: 2048
   skip_all_pass_groups: true
   shaping_enabled: true
   penalty_dropped_rt_legs: 0.50
@@ -82,7 +82,7 @@ optim:
   min_lr_ratio: 0.15
   weight_decay: 0.01
   max_grad_norm: 1.0
-  total_steps: 20
+  total_steps: 15
   warmup_steps: 2
   ppo_epochs: 2
   use_8bit_adam: false
