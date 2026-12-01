@@ -46,7 +46,9 @@ async def run_all(args: argparse.Namespace) -> None:
     vllm_mgr.start()
 
     base_label = args.base_label or f"Base {Path(args.base_model).name}"
-    checkpoints: Dict[str, Optional[str]] = {base_label: None}
+    checkpoints: Dict[str, Optional[str]] = {}
+    if not args.skip_base:
+        checkpoints[base_label] = None
     if args.stage1_adapter:
         checkpoints["Stage 1 (Airline)"] = args.stage1_adapter
     for spec in args.extra_adapter or []:
@@ -113,6 +115,11 @@ def main() -> None:
         type=str,
         default=None,
         help="Optional label for the adapter-free base model (defaults to 'Base <model_name>').",
+    )
+    parser.add_argument(
+        "--skip-base",
+        action="store_true",
+        help="Skip evaluating the adapter-free base model (useful when SFT-Only was already evaluated in a prior gate step).",
     )
     parser.add_argument("--stage1-adapter", type=str, default=None)
     parser.add_argument(
