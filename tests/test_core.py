@@ -968,6 +968,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertEqual(_free_bag_allowance("gold", "business", 3), 12)
 
         # Payment split respects <=1 cert (no wasted excess), <=3 gift cards, <=1 credit card
+        # AND emits clue-free human preference text (zero raw payment IDs or dollar splits!)
         user = {
             "payment_methods": {
                 "cert_1": {"source": "certificate", "id": "cert_1", "amount": 500.0},
@@ -977,10 +978,35 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         }
         split = _compute_payment_split(user, 700)
         self.assertIsNotNone(split)
-        payments, cc_amt, _ = split  # type: ignore[misc]
+        payments, cc_amt, split_desc = split  # type: ignore[misc]
         self.assertEqual(sum(p["amount"] for p in payments), 700)
         self.assertEqual(cc_amt, 80)
         self.assertEqual([p["payment_id"] for p in payments], ["cert_1", "gc_1", "cc_1"])
+        self.assertNotIn("cert_1", split_desc)
+        self.assertNotIn("$500", split_desc)
+        self.assertIn("travel certificate", split_desc)
+
+        # Synthetic clue-leak guard catches raw payment_ids, target HAT flights, & comm_info leaks
+        from tau2_opd.data_gen import has_leaked_synthetic_clues
+
+        dirty_inst = {
+            "known_info": "Pay with gift_card_6470207, book HAT129, total 189.",
+        }
+        leaks = has_leaked_synthetic_clues(
+            instructions=dirty_inst,
+            actions=[{"name": "book_reservation", "arguments": {"flights": [{"flight_number": "HAT129"}]}}],
+            communicate_info=["189"],
+        )
+        self.assertEqual(len(leaks), 3)
+        clean_inst = {"known_info": "Mohamed Taylor, user ID mohamed_taylor_9830."}
+        self.assertEqual(
+            has_leaked_synthetic_clues(
+                instructions=clean_inst,
+                actions=[{"name": "book_reservation", "arguments": {"flights": [{"flight_number": "HAT129"}]}}],
+                communicate_info=["189"],
+            ),
+            [],
+        )
 
         # Update payment picks GC if sufficient else CC
         self.assertEqual(_pick_update_payment_id(user, 100), "gc_1")

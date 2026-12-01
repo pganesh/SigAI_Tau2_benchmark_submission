@@ -490,9 +490,10 @@ def _compute_payment_split(
             amt = int(best_cert["amount"])
             payments.append({"payment_id": best_cert["id"], "amount": amt})
             remaining -= amt
-            notes.append(f"certificate {best_cert['id']} (${amt})")
+            notes.append("your travel certificate as much as possible")
 
     if use_gc and remaining > 0 and gcs:
+        used_any_gc = False
         for gc in gcs[:3]:
             if remaining <= 0:
                 break
@@ -500,7 +501,9 @@ def _compute_payment_split(
             if amt > 0:
                 payments.append({"payment_id": gc["id"], "amount": amt})
                 remaining -= amt
-                notes.append(f"gift card {gc['id']} (${amt})")
+                used_any_gc = True
+        if used_any_gc:
+            notes.append("your gift card balance as much as possible")
 
     cc_charge = 0
     if remaining > 0:
@@ -509,11 +512,73 @@ def _compute_payment_split(
         cc = ccs[0]
         payments.append({"payment_id": cc["id"], "amount": remaining})
         cc_charge = remaining
-        notes.append(f"credit card {cc['id']} ({cc.get('brand', 'card')} ending {cc.get('last_four', '')}, ${remaining})")
+        brand = str(cc.get("brand", "credit card")).replace("_", " ").title()
+        last4 = str(cc.get("last_four", ""))
+        if len(ccs) > 1 and last4:
+            notes.append(f"your {brand} card ending in {last4}")
+        elif brand and brand.lower() != "credit card":
+            notes.append(f"your {brand} credit card")
+        else:
+            notes.append("your credit card on file")
 
     if not payments:
         return None
-    return payments, cc_charge, ", ".join(notes)
+    if len(notes) == 1:
+        split_desc = notes[0]
+    else:
+        split_desc = ", then ".join(notes[:-1]) + f", and cover the rest with {notes[-1]}"
+    return payments, cc_charge, split_desc
+
+
+_LEAKED_PM_ID_RE = re.compile(r"(?:credit_card|gift_card|certificate)_\d+")
+
+
+def has_leaked_synthetic_clues(
+    instructions: Dict[str, Any],
+    actions: Sequence[Dict[str, Any]],
+    communicate_info: Sequence[str],
+    reservations_db: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Return list of clue-leak violations if a synthetic user_scenario leaks DB IDs or answers.
+
+    Enforces official tau2-bench Airline difficulty by rejecting:
+      - raw payment IDs (`credit_card_...`, `gift_card_...`, `certificate_...`),
+      - target `HAT###` flight numbers the agent must discover via search tools,
+      - expected `communicate_info` numeric answers (length >= 2).
+    """
+    blob = json.dumps(instructions, ensure_ascii=False)
+    violations: List[str] = []
+    pm_hits = _LEAKED_PM_ID_RE.findall(blob)
+    if pm_hits:
+        violations.append(f"leaked_payment_ids:{sorted(set(pm_hits))}")
+
+    res_db = reservations_db or {}
+    existing_flights: Set[str] = set()
+    target_flights: Set[str] = set()
+    for act in actions:
+        name = str(act.get("name", ""))
+        args = act.get("arguments") or {}
+        rid = str(args.get("reservation_id", ""))
+        if rid and rid in res_db:
+            for fl in res_db[rid].get("flights") or []:
+                existing_flights.add(str(fl.get("flight_number", "")))
+        if name in ("book_reservation", "update_reservation_flights"):
+            for fl in args.get("flights") or []:
+                fnum = str(fl.get("flight_number", ""))
+                if fnum and fnum not in existing_flights:
+                    target_flights.add(fnum)
+    fl_hits = sorted(f for f in target_flights if f in blob)
+    if fl_hits:
+        violations.append(f"leaked_target_flights:{fl_hits}")
+
+    ci_hits = sorted(
+        str(c)
+        for c in communicate_info
+        if len(str(c)) >= 2 and re.search(rf"\b{re.escape(str(c))}\b", blob)
+    )
+    if ci_hits:
+        violations.append(f"leaked_comm_info:{ci_hits}")
+    return violations
 
 
 def _pick_update_payment_id(user: Dict[str, Any], delta_price: int) -> Optional[str]:
@@ -4601,6 +4666,7 @@ def generate_verified_airline_tasks(
             if wants_transfer
             else "- Do NOT ask the agent to transfer to a human agent.\n"
         )
+        res_db_map = db_dict.get("reservations") or {}
         prompt = (
             "Write a realistic, concise official τ²-bench Airline customer `user_scenario` for the ALREADY-VERIFIED ground-truth task below.\n\n"
             f"Scenario Type: {cand['slot_type']} ({cand['cluster']})\n"
@@ -4608,8 +4674,7 @@ def generate_verified_airline_tasks(
             f"{cand['facts']}\n"
             f"{res_id_hint}\n"
             f"{guidance_block}"
-            f"Customer Profile: name={user['name']['first_name']} {user['name']['last_name']}, user_id={user['user_id']}, "
-            f"dob={user['dob']}, membership={user['membership']}.\n\n"
+            f"Customer Profile: name={user['name']['first_name']} {user['name']['last_name']}, user_id={user['user_id']}.\n\n"
             "Return ONLY valid JSON with these exact keys:\n"
             "{\n"
             '  "purpose": "<1-sentence task goal>",\n'
@@ -4617,60 +4682,78 @@ def generate_verified_airline_tasks(
             '    "instructions": {\n'
             '      "domain": "airline",\n'
             '      "reason_for_call": "<1-3 crisp sentences stating what the user wants initially>",\n'
-            '      "known_info": "<name, user_id, and exact trip/payment/passenger facts>",\n'
+            '      "known_info": "<minimal official style: name, user_id, and ONLY facts the user would naturally know (no own DOB/membership, no payment IDs, no pre-computed dollar splits)>",\n'
             '      "unknown_info": "<what the user does not know, or empty string>",\n'
-            '      "task_instructions": "<concise multi-turn instructions: follow Scenario-Specific Multi-Turn Behavior exactly, provide secondary details when asked, and confirm clearly when agent asks for confirmation>"\n'
+            '      "task_instructions": "<concise multi-turn instructions: follow Scenario-Specific Multi-Turn Behavior exactly, state payment preferences naturally without raw IDs or dollar splits, and confirm clearly when asked>"\n'
             "    }\n"
             "  }\n"
             "}\n"
             "Strict style rules (matching official τ²-bench Airline):\n"
             "- Sound like a normal airline customer (concise, natural, NOT robotic).\n"
-            "- Every exact constraint needed to uniquely identify the ground-truth action(s) MUST appear in `reason_for_call`, `known_info`, or `task_instructions`.\n"
+            "- Every preference needed to uniquely identify the ground-truth action(s) (route, date, cabin, cheapest/shortest, bag count, insurance, passenger name/DOB if changing to a DIFFERENT person) MUST appear naturally.\n"
+            "- NEVER leak internal database IDs (`credit_card_...`, `gift_card_...`, `certificate_...`), pre-computed payment split dollar amounts, target `HAT###` flight numbers to be searched, or expected `communicate_info` answers! State human payment preferences instead (e.g., 'use travel certificates first, then gift cards, then your Visa ending in 1234', or 'use your gift card on file').\n"
+            "- Keep `known_info` minimal like official τ²-bench (name + user_id + only facts the user would naturally state; omit own DOB/membership unless booking/updating a third-party passenger).\n"
             "- Do NOT mention internal tool names or internal JSON schemas.\n"
             f"{xfer_rule}"
         )
-        try:
-            resp = _get_thread_client().models.generate_content(
-                model=generator_model,
-                contents=prompt,
-                config=gen_config,
-            )
-            spec = json.loads(resp.text or "{}")
-            us = spec.get("user_scenario")
-            inst = (us or {}).get("instructions") if isinstance(us, dict) else None
-            if not isinstance(inst, dict) or not inst.get("reason_for_call") or not inst.get("known_info"):
-                return None
-            inst["domain"] = "airline"
-            spec_blob = json.dumps(spec, ensure_ascii=False)
-            if any(rid in spec_blob for rid in forbidden_res_ids) or any(
-                uid in spec_blob for uid in forbidden_user_ids
-            ):
-                return None
+        cur_prompt = prompt
+        for _attempt in range(2):
+            try:
+                resp = _get_thread_client().models.generate_content(
+                    model=generator_model,
+                    contents=cur_prompt,
+                    config=gen_config,
+                )
+                spec = json.loads(resp.text or "{}")
+                us = spec.get("user_scenario")
+                inst = (us or {}).get("instructions") if isinstance(us, dict) else None
+                if not isinstance(inst, dict) or not inst.get("reason_for_call") or not inst.get("known_info"):
+                    continue
+                inst["domain"] = "airline"
+                spec_blob = json.dumps(spec, ensure_ascii=False)
+                if any(rid in spec_blob for rid in forbidden_res_ids) or any(
+                    uid in spec_blob for uid in forbidden_user_ids
+                ):
+                    return None
+                leaks = has_leaked_synthetic_clues(
+                    instructions=inst,
+                    actions=cand["actions"],
+                    communicate_info=cand["communicate_info"],
+                    reservations_db=res_db_map,
+                )
+                if leaks:
+                    cur_prompt = (
+                        prompt
+                        + f"\n\nPREVIOUS DRAFT REJECTED FOR CLUE LEAKS ({', '.join(leaks)}). "
+                        "Rewrite strictly WITHOUT any payment_id strings, target HAT### flight numbers, or communicate_info answers!"
+                    )
+                    continue
 
-            formatted_actions = []
-            for a_idx, act in enumerate(cand["actions"]):
-                fa: Dict[str, Any] = {
-                    "action_id": f"synth_pending_{a_idx}",
-                    "requestor": "assistant",
-                    "name": act["name"],
-                    "arguments": act["arguments"],
+                formatted_actions = []
+                for a_idx, act in enumerate(cand["actions"]):
+                    fa: Dict[str, Any] = {
+                        "action_id": f"synth_pending_{a_idx}",
+                        "requestor": "assistant",
+                        "name": act["name"],
+                        "arguments": act["arguments"],
+                    }
+                    if act["name"] == "transfer_to_human_agents":
+                        fa["compare_args"] = []
+                    formatted_actions.append(fa)
+                return {
+                    "cluster": f"{cand['slot_type']}: {cand['cluster']}",
+                    "purpose": str(spec.get("purpose") or cand["cluster"]),
+                    "user_scenario": us,
+                    "formatted_actions": formatted_actions,
+                    "communicate_info": list(cand["communicate_info"]),
                 }
-                if act["name"] == "transfer_to_human_agents":
-                    fa["compare_args"] = []
-                formatted_actions.append(fa)
-            return {
-                "cluster": f"{cand['slot_type']}: {cand['cluster']}",
-                "purpose": str(spec.get("purpose") or cand["cluster"]),
-                "user_scenario": us,
-                "formatted_actions": formatted_actions,
-                "communicate_info": list(cand["communicate_info"]),
-            }
-        except Exception as exc:
-            with lock:
-                if state["err_logged"] < 5:
-                    state["err_logged"] += 1
-                    print(f"  [airline phrase err] {exc}", flush=True)
-            return None
+            except Exception as exc:
+                with lock:
+                    if state["err_logged"] < 5:
+                        state["err_logged"] += 1
+                        print(f"  [airline phrase err] {exc}", flush=True)
+                return None
+        return None
 
     workers = max(1, concurrency)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
