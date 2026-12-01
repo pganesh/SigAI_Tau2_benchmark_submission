@@ -607,19 +607,19 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertFalse(c1.optim.use_8bit_adam)
         self.assertEqual(c1.optim.total_steps, 15)
         self.assertEqual(c1.optim.ppo_epochs, 2)
-        self.assertAlmostEqual(c1.data.official_task_ratio, 0.0)
-        self.assertEqual(c1.data.dev_probe_num_tasks, 0)
-        self.assertEqual(c1.data.dev_probe_synth_tasks, 16)
+        self.assertAlmostEqual(c1.data.official_task_ratio, 0.67)
+        self.assertEqual(c1.data.dev_probe_num_tasks, 6)
+        self.assertEqual(c1.data.dev_probe_synth_tasks, 6)
         self.assertEqual(c1.data.dev_probe_trials, 4)
-        self.assertEqual(c1.data.min_nonmut_per_batch, 1)
-        self.assertIn("airline_synth_only_train.json", c1.data.train_tasks_path)
+        self.assertEqual(c1.data.min_nonmut_per_batch, 2)
+        self.assertIn("airline_train_hard_v7.json", c1.data.train_tasks_path)
 
         # Stage 2 Telecom continual replay config
         self.assertEqual(c2.model.base_model_id, "Qwen/Qwen3.5-9B")
         self.assertEqual(c2.model.max_think_tokens_per_turn, 1280)
         self.assertEqual(c2.model.max_seq_len, 24576)
         self.assertTrue(c2.replay.enabled)
-        self.assertIn("airline_synth_only_train.json", str(c2.replay.replay_tasks_path))
+        self.assertIn("airline_train_hard_v7.json", str(c2.replay.replay_tasks_path))
         self.assertEqual(c1.user_sim.max_turns, 24)
         self.assertEqual(c2.user_sim.max_turns, 16)
 
@@ -998,9 +998,10 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         from tau2_opd.trainer import SingleGPUContinualTrainer, task_has_mutating_action
 
         cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "stage1_airline_grpo.yaml")
-        self.assertEqual(cfg.data.official_task_ratio, 0.0)
+        self.assertAlmostEqual(cfg.data.official_task_ratio, 0.67)
         self.assertTrue(cfg.loss.hint_distill_enabled)
-        self.assertEqual(cfg.data.dev_probe_synth_tasks, 16)
+        self.assertEqual(cfg.data.dev_probe_num_tasks, 6)
+        self.assertEqual(cfg.data.dev_probe_synth_tasks, 6)
         self.assertEqual(cfg.data.dev_probe_temperature, 0.2)
 
         with tempfile.TemporaryDirectory() as tmp:

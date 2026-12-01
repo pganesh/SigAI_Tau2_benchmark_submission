@@ -1,9 +1,9 @@
-# Stage 1: Direct High-Signal Shaped G=8 Dr.GRPO on Base Qwen/Qwen3.5-9B (15 steps, extensible!)
-# Base Qwen/Qwen3.5-9B already scores 73.75% pass@1 / 50.0% pass^8 with clean native <think>.
-# Trains on 280 100%-Layer-4-verified pure-synthetic tasks (0 overlap with all 50 official tasks).
+# Stage 1 v7: Official-Heavy Direct Shaped G=8 Dr.GRPO on Base Qwen/Qwen3.5-9B (15 steps, extensible!)
+# Trains 67% on the 30 official Airline train tasks (4/step) + 33% Frontier-Hard synthetic (2/step),
+# strictly disjoint from the 20 locked official Airline holdout tasks in holdout_ids.json.
 # Auto-resumes cleanly if total_steps is extended (e.g. 15 -> 25/30) after inspecting Step 15 results.
 
-stage_name: stage1_qwen35_9b_grpo_direct
+stage_name: stage1_qwen35_9b_grpo_v7
 domain: airline
 
 model:
@@ -89,24 +89,24 @@ optim:
   use_8bit_adam: false
 
 data:
-  train_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_synth_only_train.json
+  train_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_train_hard_v7.json
   holdout_ids_path: /content/drive/MyDrive/tau2_opd/data/holdout_ids.json
-  official_task_ratio: 0.0
-  dev_probe_num_tasks: 0
-  dev_probe_synth_tasks: 16
+  official_task_ratio: 0.67
+  dev_probe_num_tasks: 6
+  dev_probe_synth_tasks: 6
   dev_probe_every_steps: 5
   dev_probe_trials: 4
   dev_probe_temperature: 0.2
   dev_probe_user_sim_model: gemini-3.8-flash
   best_ckpt_min_step: 5
   adaptive_task_sampling: true
-  min_nonmut_per_batch: 1
+  min_nonmut_per_batch: 2
 
 replay:
   enabled: false
 
 checkpoint:
-  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_direct
+  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v7
   init_adapter_path: null
   save_every_steps: 5
   export_frozen_name: airline_frozen

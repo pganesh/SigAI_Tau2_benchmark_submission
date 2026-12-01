@@ -86,15 +86,15 @@ data:
 replay:
   enabled: true
   domain: airline
-  airline_frozen_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_direct/airline_frozen
-  replay_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_synth_only_train.json
+  airline_frozen_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v7/airline_frozen
+  replay_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_train_hard_v7.json
   replay_tasks_per_step: 2
   replay_group_size: 2
   replay_kl_weight: 0.75
 
 checkpoint:
   output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage2_telecom_qwen35_9b
-  init_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_direct/airline_frozen
+  init_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v7/airline_frozen
   save_every_steps: 5
   export_frozen_name: final_student
   seed: 137

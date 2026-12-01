@@ -77,6 +77,11 @@ def main() -> None:
         help="Use AIRLINE_HARD_HIGH_VARIANCE_SLOTS weighted heavily toward top failure modes & policy edge cases.",
     )
     parser.add_argument(
+        "--frontier-hard-schedule",
+        action="store_true",
+        help="Use AIRLINE_FRONTIER_HARD_SLOTS calibrated for strong reasoning models like Qwen3.5-9B.",
+    )
+    parser.add_argument(
         "--output-filename",
         type=str,
         default="airline_synth_only_train.json",
@@ -141,6 +146,7 @@ def main() -> None:
         exclude_all_official=args.pure_synthetic,
         output_filename=args.output_filename,
         use_hard_schedule=args.hard_schedule,
+        use_frontier_hard_schedule=args.frontier_hard_schedule,
     )
     print(f"  -> Wrote {airline_path}")
 
