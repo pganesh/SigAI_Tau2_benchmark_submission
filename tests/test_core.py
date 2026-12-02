@@ -836,6 +836,33 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         empty_t, chars_t, tot_t = episode_think_stats(ep_mix)
         self.assertEqual((empty_t, chars_t, tot_t), (1, len("Verify round-trip legs"), 2))
 
+        # 4. Verify _find_latest_resume_adapter ALWAYS prefers exact step_NNNN over overwritten airline_frozen
+        from tau2_opd.config import CheckpointConfig, DataConfig, TrainConfig
+        from tau2_opd.trainer import SingleGPUContinualTrainer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            out = tp / "ckpt"
+            out.mkdir()
+            (out / "step_0015").mkdir()
+            (out / "airline_frozen").mkdir()
+            (out / "trainer_state.json").write_text(
+                json.dumps({"step": 15, "latest_checkpoint_dir": str(out / "airline_frozen")}),
+                encoding="utf-8",
+            )
+            holdout = tp / "holdout.json"
+            holdout.write_text(json.dumps({"airline": {"test_task_ids": []}}), encoding="utf-8")
+            tasks = tp / "tasks.json"
+            tasks.write_text(json.dumps([{"id": "1"}]), encoding="utf-8")
+            tr = SingleGPUContinualTrainer(
+                TrainConfig(
+                    domain="airline",
+                    data=DataConfig(train_tasks_path=str(tasks), holdout_ids_path=str(holdout), dev_probe_num_tasks=0),
+                    checkpoint=CheckpointConfig(output_dir=str(out)),
+                )
+            )
+            self.assertEqual(tr._find_latest_resume_adapter(), out / "step_0015")
+
     def test_dr_grpo_length_unbiased_per_token_gradient(self) -> None:
         try:
             import torch

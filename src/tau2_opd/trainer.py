@@ -531,6 +531,11 @@ class SingleGPUContinualTrainer:
         if not self.state_path.exists():
             return None
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        step = int(state.get("step", 0))
+        if step > 0:
+            exact_step_dir = self.output_dir / f"step_{step:04d}"
+            if exact_step_dir.exists():
+                return exact_step_dir
         latest = state.get("latest_checkpoint_dir")
         if latest and Path(latest).exists():
             return Path(latest)
@@ -595,7 +600,7 @@ class SingleGPUContinualTrainer:
                 },
                 ckpt_dir / "optimizer.pt",
             )
-        if custom_name is None:
+        if custom_name is None and not final:
             self.state_path.write_text(
                 json.dumps(
                     {
