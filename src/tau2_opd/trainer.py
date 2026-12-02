@@ -654,10 +654,19 @@ class SingleGPUContinualTrainer:
                         )
                     )
                 )
-                if any(ep.reward > 0.5 for ep in group):
+                valid_indices = [
+                    i for i, ep in enumerate(group) if ep.terminated_reason != "user_sim_api_error"
+                ]
+                if not valid_indices:
+                    return g_idx, group, None, None, []
+                valid_pass_rate = sum(1 for i in valid_indices if group[i].reward > 0.5) / len(valid_indices)
+                if valid_pass_rate > float(self.cfg.loss.hint_max_pass_rate) + 1e-9:
+                    return g_idx, group, None, None, []
+                fail_indices = [i for i in valid_indices if group[i].reward <= 0.5]
+                if not fail_indices:
                     return g_idx, group, None, None, []
                 cand_indices = sorted(
-                    range(len(group)),
+                    fail_indices,
                     key=lambda i: (
                         group[i].terminated_reason == "context_limit",
                         group[i].num_assistant_turns,
@@ -767,7 +776,11 @@ class SingleGPUContinualTrainer:
                 hint_coros = []
                 hint_task_map: List[int] = []
                 for g_idx, group in enumerate(domain_groups):
-                    if any(ep.reward > 0.5 for ep in group):
+                    valid_eps = [ep for ep in group if ep.terminated_reason != "user_sim_api_error"]
+                    if not valid_eps:
+                        continue
+                    valid_pass_rate = sum(1 for ep in valid_eps if ep.reward > 0.5) / len(valid_eps)
+                    if valid_pass_rate > float(self.cfg.loss.hint_max_pass_rate) + 1e-9:
                         continue
                     n_zero_fail_tasks += 1
                     rep_pair = next(
@@ -1070,11 +1083,15 @@ class SingleGPUContinualTrainer:
                 continue
 
             if only_all_fail_representatives:
-                if any(r > 0.5 for r in rewards):
-                    continue  # Mixed group: Dr.GRPO already has variance!
+                valid_pass_rate = sum(1 for r in rewards if r > 0.5) / len(rewards)
+                if valid_pass_rate > float(self.cfg.loss.hint_max_pass_rate) + 1e-9:
+                    continue  # Above hint threshold: Dr.GRPO already has ample passes!
+                fail_valid_indices = [i for i in valid_indices if group[i].reward <= 0.5]
+                if not fail_valid_indices:
+                    continue
                 # Pick cleanest (shortest non-context-limit) failure as representative
                 cand_indices = sorted(
-                    valid_indices,
+                    fail_valid_indices,
                     key=lambda i: (
                         group[i].terminated_reason == "context_limit",
                         group[i].num_assistant_turns,

@@ -73,6 +73,7 @@ class LossConfig:
     hint_rollouts_per_task: int = 4
     hint_sft_weight: float = 0.18
     max_hint_wins_per_task: int = 1
+    hint_max_pass_rate: float = 0.0  # 0.0 = 0/8 only; 0.25 = 0/8, 1/8, and 2/8 hard tasks
     opsd_adv_clip: float = 3.0
     gate_opsd_by_first_error_turn: bool = True
     normalize_by_active_tokens: bool = True

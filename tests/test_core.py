@@ -597,6 +597,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertTrue(c1.loss.hint_distill_enabled)
         self.assertEqual(c1.loss.hint_rollouts_per_task, 4)
         self.assertAlmostEqual(c1.loss.hint_sft_weight, 0.20)
+        self.assertAlmostEqual(c1.loss.hint_max_pass_rate, 0.25)
         self.assertAlmostEqual(c1.loss.kl_ref_weight, 0.025)
         self.assertAlmostEqual(c1.loss.kl_target, 0.020)
         self.assertTrue(c1.loss.sft_first_epoch_only)
