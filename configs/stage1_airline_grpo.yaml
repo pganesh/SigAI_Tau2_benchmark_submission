@@ -1,7 +1,7 @@
 # Stage 1 v8: Think-Preserving Balanced Direct Shaped G=8 Dr.GRPO on Base Qwen/Qwen3.5-9B (15 steps)
 # Fixes the 5 v7 forensic root causes:
 #   1. Preserves native <think> CoT (no penalty on passing rollouts, true Dr.GRPO batch-mean token
-#      scaling, max_think_tokens=2048, positive_sft_weight=0.0, live avg_thk/empty_thk logging).
+#      scaling, max_think_tokens=1280 apples-to-apples vs Base/v7, positive_sft_weight=0.0, live avg_thk logging).
 #   2. Symmetric shaping (spurious_mutation=0.25 vs missed_mutation=0.25, min_nonmut_per_batch=1).
 #   3. Broader hard-task diversity (official_task_ratio=0.50 -> 3 official + 3 clue-free synth/step)
 #      + 50:1 adaptive downweighting on mastered 8/8 tasks to slash all-pass waste.
@@ -15,7 +15,7 @@ model:
   base_model_id: Qwen/Qwen3.5-9B
   dtype: bfloat16
   enable_thinking: true
-  max_think_tokens_per_turn: 2048
+  max_think_tokens_per_turn: 1280
   max_seq_len: 24576
   lora_r: 32
   lora_alpha: 64
@@ -50,7 +50,7 @@ rollout:
   group_size: 8
   temperature: 0.7
   top_p: 0.95
-  max_new_tokens_per_turn: 3072
+  max_new_tokens_per_turn: 2048
   vllm_gpu_memory_utilization: 0.88
   vllm_sleep_level: 1
   enable_prefix_caching: true
