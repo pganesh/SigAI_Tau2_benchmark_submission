@@ -509,6 +509,20 @@ class SingleGPUContinualTrainer:
                 ckpt = torch.load(opt_path, map_location="cpu")
                 self.optimizer.load_state_dict(ckpt["optimizer"])
                 self.scheduler.load_state_dict(ckpt["scheduler"])
+                # Re-sync LR & cosine schedule to current config when extending total_steps / lr
+                new_base_lr = float(self.cfg.optim.lr)
+                eff_lr = new_base_lr * lr_lambda(self.step)
+                for pg in self.optimizer.param_groups:
+                    pg["initial_lr"] = new_base_lr
+                    pg["lr"] = eff_lr
+                self.scheduler.base_lrs = [new_base_lr for _ in self.optimizer.param_groups]
+                self.scheduler.last_epoch = self.step
+                self.scheduler._last_lr = [eff_lr for _ in self.optimizer.param_groups]
+                print(
+                    f"[init] Resumed optimizer at step={self.step}/{self.cfg.optim.total_steps} "
+                    f"-> effective lr={eff_lr:.2e} (base={new_base_lr:.2e}, kl_w={self.current_kl_weight:.4f})",
+                    flush=True,
+                )
 
         # Export initial student adapter for vLLM hot-swap
         self._save_adapter_for_hotswap()

@@ -1,11 +1,12 @@
-# Stage 1 v8: Think-Preserving Balanced Direct Shaped G=8 Dr.GRPO on Base Qwen/Qwen3.5-9B (15 steps)
-# Fixes the 5 v7 forensic root causes:
+# Stage 1 v8 (Extended Steps 16-30): Think-Preserving Balanced Direct Shaped G=8 Dr.GRPO on Base Qwen/Qwen3.5-9B
+# Resumes seamlessly from step_0015 (kl_ref=0.0023, holdout=77.50%/60.0%, avg_thk=716c) to push kl_ref
+# into Qwen3.5-9B's proven 0.008-0.015 sweet spot while preserving native <think> CoT:
 #   1. Preserves native <think> CoT (no penalty on passing rollouts, true Dr.GRPO batch-mean token
 #      scaling, max_think_tokens=1280 apples-to-apples vs Base/v7, positive_sft_weight=0.0, live avg_thk logging).
 #   2. Symmetric shaping (spurious_mutation=0.25 vs missed_mutation=0.25, min_nonmut_per_batch=1).
 #   3. Broader hard-task diversity (official_task_ratio=0.50 -> 3 official + 3 clue-free synth/step)
-#      + 50:1 adaptive downweighting on mastered 8/8 tasks to slash all-pass waste.
-#   4. Calibrated LR/KL for Qwen3.5-9B's 0.010-0.020 KL sweet spot (lr=1.5e-5, kl_target=0.020).
+#      + 50:1 adaptive downweighting on mastered 8/8 tasks + 0/8-2/8 Neon hints.
+#   4. Extended LR/KL schedule (lr=3.0e-5, total_steps=30, kl_target=0.015) so steps 16-30 climb cleanly.
 #   5. Resilient 5-retry Gemini 504 handling + masking API-aborted rollouts from GRPO loss.
 
 stage_name: stage1_qwen35_9b_grpo_v8
@@ -72,9 +73,9 @@ loss:
   dr_grpo_length_unbiased: true
   clip_low: 0.20
   clip_high: 0.28
-  kl_ref_weight: 0.025
-  kl_target: 0.020
-  kl_min_weight: 0.015
+  kl_ref_weight: 0.020
+  kl_target: 0.015
+  kl_min_weight: 0.010
   kl_max_weight: 0.12
   sft_first_epoch_only: true
   chunk_size: 2048
@@ -87,11 +88,11 @@ loss:
   penalty_placeholder_args: 0.20
 
 optim:
-  lr: 1.5e-5
+  lr: 3.0e-5
   min_lr_ratio: 0.30
   weight_decay: 0.01
   max_grad_norm: 1.0
-  total_steps: 15
+  total_steps: 30
   warmup_steps: 2
   ppo_epochs: 2
   use_8bit_adam: false
