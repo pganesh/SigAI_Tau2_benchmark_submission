@@ -85,10 +85,12 @@ class LossConfig:
     sft_first_epoch_only: bool = True
     chunk_size: int = 512
     skip_all_pass_groups: bool = False
+    dr_grpo_length_unbiased: bool = True
     shaping_enabled: bool = True
     penalty_dropped_rt_legs: float = 0.50
-    penalty_spurious_mutation: float = 0.50
-    penalty_runaway_think: float = 0.30
+    penalty_spurious_mutation: float = 0.25
+    penalty_missed_mutation: float = 0.25
+    penalty_runaway_think: float = 0.15
     penalty_placeholder_args: float = 0.20
 
 

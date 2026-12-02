@@ -179,7 +179,8 @@ class GeminiUserSimulator:
         raw = ""
         native_tool_calls: List[Dict[str, Any]] = []
         last_err: Optional[Exception] = None
-        for attempt in range(3):
+        max_retries = 5
+        for attempt in range(max_retries):
             try:
                 resp = client.models.generate_content(
                     model=self.model_name,
@@ -218,14 +219,15 @@ class GeminiUserSimulator:
                         f"Fatal Gemini user-simulator API error on '{self.model_name}': {exc}"
                     ) from exc
                 last_err = exc
-                time.sleep(1.5 * (attempt + 1))
+                backoff = min(15.0, 1.5 * (2**attempt))
+                time.sleep(backoff)
 
         if last_err is not None and not raw and not native_tool_calls:
             print(
-                f"[warn] User simulator ({self.model_name}) failed after 3 retries: {last_err}",
+                f"[warn] User simulator ({self.model_name}) failed after {max_retries} retries: {last_err}",
                 flush=True,
             )
-            raw = "Okay, thank you. ###STOP###"
+            raw = "###USER_SIM_API_ERROR###"
 
         # Parse optional Telecom user-side tool calls (both native function_call and XML tags)
         user_tool_calls: List[Dict[str, Any]] = list(native_tool_calls)
@@ -450,12 +452,29 @@ class Tau2DomainRunner:
             [{"role": "assistant", "content": "Hi! How can I help you today?"}],
             user_tools=user_tool_schemas,
         )
+        assistant_turn_idx = 0
+        terminated_reason = "max_turns"
+        if "###USER_SIM_API_ERROR###" in opening:
+            terminated_reason = "user_sim_api_error"
+            return EpisodeResult(
+                task_id=str(task_dict.get("id", "unknown")),
+                domain=self.domain,
+                reward=0.0,
+                turns=turns,
+                policy_text=policy_text,
+                expected_actions=(
+                    task_dict.get("evaluation_criteria", {}).get("actions")
+                    or task_dict.get("expected_actions")
+                    or []
+                ),
+                eval_details={"user_sim_api_error": True},
+                num_assistant_turns=0,
+                terminated_reason=terminated_reason,
+            )
+
         turns.append(ChatTurn(role="user", content=opening))
         agent_messages.append({"role": "user", "content": opening})
         user_visible_history.append({"role": "user", "content": opening})
-
-        assistant_turn_idx = 0
-        terminated_reason = "max_turns"
 
         for _ in range(self.user_sim_cfg.max_turns):
             step_out = await policy_fn(agent_messages)
@@ -566,6 +585,10 @@ class Tau2DomainRunner:
                     user_sys_prompt, user_visible_history, user_tools=user_tool_schemas
                 )
 
+            if "###USER_SIM_API_ERROR###" in user_reply:
+                terminated_reason = "user_sim_api_error"
+                break
+
             if "###STOP###" in user_reply:
                 clean_stop = user_reply.replace("###STOP###", "").strip()
                 if clean_stop:
@@ -591,6 +614,8 @@ class Tau2DomainRunner:
         )
         # Match official tau2-bench evaluate_simulation: premature termination
         # (max_turns or context_limit) always yields reward = 0.0 so RL never rewards looping.
+        if terminated_reason == "user_sim_api_error":
+            eval_details["user_sim_api_error"] = True
         if terminated_reason not in ("user_stop", "agent_transfer") and reward > 0.0:
             eval_details["terminated_zeroed"] = True
             eval_details["pre_termination_reward"] = reward

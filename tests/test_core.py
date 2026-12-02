@@ -577,41 +577,44 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertIn("airline_sft_trajectories.jsonl", sft_raw["sft_data_path"])
         self.assertEqual(sft_raw["merged_output_dir"], "/content/sft_merged_qwen35_9b")
 
-        # Direct High-Signal Shaped G=8 Dr.GRPO config (from Base Qwen/Qwen3.5-9B, 15 steps extensible)
+        # Direct Think-Preserving Balanced G=8 Dr.GRPO config (v8, from Base Qwen/Qwen3.5-9B)
         self.assertEqual(c1.model.base_model_id, "Qwen/Qwen3.5-9B")
         self.assertIsNone(c1.checkpoint.init_adapter_path)
         self.assertEqual(c1.model.lora_r, 32)
         self.assertEqual(c1.model.lora_alpha, 64)
-        self.assertEqual(c1.model.max_think_tokens_per_turn, 1280)
+        self.assertEqual(c1.model.max_think_tokens_per_turn, 2048)
         self.assertEqual(c1.model.max_seq_len, 24576)
         self.assertEqual(c1.rollout.tasks_per_step, 6)
         self.assertEqual(c1.rollout.group_size, 8)
         self.assertEqual(c1.rollout.max_batch_size, 64)
         self.assertAlmostEqual(c1.rollout.vllm_gpu_memory_utilization, 0.88)
-        self.assertEqual(c1.rollout.max_new_tokens_per_turn, 2048)
+        self.assertEqual(c1.rollout.max_new_tokens_per_turn, 3072)
         self.assertEqual(c1.user_sim.train_model, "gemini-3.8-flash")
         self.assertEqual(c1.loss.opsd_weight, 0.0)
         self.assertEqual(c1.loss.grpo_weight, 2.0)
-        self.assertAlmostEqual(c1.loss.positive_sft_weight, 0.05)
+        self.assertAlmostEqual(c1.loss.positive_sft_weight, 0.0)
+        self.assertTrue(c1.loss.dr_grpo_length_unbiased)
         self.assertTrue(c1.loss.hint_distill_enabled)
         self.assertEqual(c1.loss.hint_rollouts_per_task, 4)
         self.assertAlmostEqual(c1.loss.hint_sft_weight, 0.20)
-        self.assertAlmostEqual(c1.loss.kl_ref_weight, 0.02)
-        self.assertAlmostEqual(c1.loss.kl_target, 0.055)
+        self.assertAlmostEqual(c1.loss.kl_ref_weight, 0.025)
+        self.assertAlmostEqual(c1.loss.kl_target, 0.020)
         self.assertTrue(c1.loss.sft_first_epoch_only)
         self.assertEqual(c1.loss.chunk_size, 2048)
         self.assertTrue(c1.loss.skip_all_pass_groups)
         self.assertTrue(c1.loss.shaping_enabled)
-        self.assertAlmostEqual(c1.optim.lr, 2.5e-5)
+        self.assertAlmostEqual(c1.loss.penalty_spurious_mutation, 0.25)
+        self.assertAlmostEqual(c1.loss.penalty_missed_mutation, 0.25)
+        self.assertAlmostEqual(c1.optim.lr, 1.5e-5)
         self.assertAlmostEqual(c1.optim.min_lr_ratio, 0.30)
         self.assertFalse(c1.optim.use_8bit_adam)
         self.assertEqual(c1.optim.total_steps, 15)
         self.assertEqual(c1.optim.ppo_epochs, 2)
-        self.assertAlmostEqual(c1.data.official_task_ratio, 0.67)
+        self.assertAlmostEqual(c1.data.official_task_ratio, 0.50)
         self.assertEqual(c1.data.dev_probe_num_tasks, 6)
         self.assertEqual(c1.data.dev_probe_synth_tasks, 6)
         self.assertEqual(c1.data.dev_probe_trials, 4)
-        self.assertEqual(c1.data.min_nonmut_per_batch, 2)
+        self.assertEqual(c1.data.min_nonmut_per_batch, 1)
         self.assertIn("airline_train_hard_v7.json", c1.data.train_tasks_path)
 
         # Stage 2 Telecom continual replay config
@@ -740,7 +743,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         )
         self.assertEqual(compute_shaped_episode_reward(ep_ok), (1.0, []))
 
-        # 2. Dropped round-trip leg (-0.50) + runaway think (-0.30) = -0.80
+        # 2. Dropped round-trip leg (-0.50) + missing </think> (-0.15) = -0.65
         ep_rt = EpisodeResult(
             task_id="t2", domain="airline", reward=0.0, policy_text="",
             expected_actions=[{
@@ -751,13 +754,13 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
                 "name": "update_reservation_flights",
                 "arguments": {"reservation_id": "R1", "flights": [{"flight_number": "H1"}]},
             }]},
-            turns=[ChatTurn(role="assistant", content="<think>long</think>\nDone.", forced_close_think=True)],
+            turns=[ChatTurn(role="assistant", content="<think>unclosed reasoning", forced_close_think=False)],
         )
         rew_rt, pens_rt = compute_shaped_episode_reward(ep_rt)
-        self.assertAlmostEqual(rew_rt, -0.80, places=5)
-        self.assertEqual(pens_rt, ["dropped_roundtrip_legs", "runaway_think"])
+        self.assertAlmostEqual(rew_rt, -0.65, places=5)
+        self.assertEqual(pens_rt, ["dropped_roundtrip_legs", "missing_close_think"])
 
-        # 3. Spurious send_certificate on refusal (-0.50) + placeholder arg (-0.20) = -0.70
+        # 3. Spurious send_certificate on refusal (-0.25) + placeholder arg (-0.20) = -0.45
         ep_cert = EpisodeResult(
             task_id="t3", domain="airline", reward=0.0, policy_text="",
             expected_actions=[],
@@ -768,19 +771,108 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
             turns=[ChatTurn(role="assistant", content="<think>cert</think>\nSent.")],
         )
         rew_cert, pens_cert = compute_shaped_episode_reward(ep_cert)
-        self.assertAlmostEqual(rew_cert, -0.70, places=5)
+        self.assertAlmostEqual(rew_cert, -0.45, places=5)
         self.assertEqual(pens_cert, ["spurious_send_certificate", "placeholder_args"])
 
-        # 4. Passing rollout with forced_close_think gets mild -0.30 -> 0.70 (still prefers clean 1.0!)
+        # 4. Symmetric missed mutation (-0.25) when required mutation was skipped on failure
+        ep_miss = EpisodeResult(
+            task_id="t3b", domain="airline", reward=0.0, policy_text="",
+            expected_actions=[{"name": "book_reservation", "arguments": {"user_id": "u1"}}],
+            eval_details={"executed_actions": [{"name": "get_user_details", "arguments": {"user_id": "u1"}}]},
+            turns=[ChatTurn(role="assistant", content="<think>check</think>\nSorry, I cannot.")],
+        )
+        rew_miss, pens_miss = compute_shaped_episode_reward(ep_miss)
+        self.assertAlmostEqual(rew_miss, -0.25, places=5)
+        self.assertEqual(pens_miss, ["missed_mutation"])
+
+        # 5. THINK PRESERVATION: Passing rollout with deep forced_close_think gets untouched 1.0!
+        # Must NEVER penalize passing trajectories for thinking (prevents empty-<think> reward hack).
         ep_pass_ft = EpisodeResult(
             task_id="t4", domain="airline", reward=1.0, policy_text="",
             expected_actions=[],
             eval_details={"executed_actions": []},
-            turns=[ChatTurn(role="assistant", content="<think>x</think>\nRefused.", forced_close_think=True)],
+            turns=[ChatTurn(role="assistant", content="<think>deep math</think>\nRefused.", forced_close_think=True)],
+        )
+        ep_pass_empty = EpisodeResult(
+            task_id="t4", domain="airline", reward=1.0, policy_text="",
+            expected_actions=[],
+            eval_details={"executed_actions": []},
+            turns=[ChatTurn(role="assistant", content="<think>\n\n</think>\nRefused.", forced_close_think=False)],
         )
         rew_pft, pens_pft = compute_shaped_episode_reward(ep_pass_ft)
-        self.assertAlmostEqual(rew_pft, 0.70, places=5)
-        self.assertEqual(pens_pft, ["runaway_think"])
+        rew_pe, pens_pe = compute_shaped_episode_reward(ep_pass_empty)
+        self.assertEqual((rew_pft, pens_pft), (1.0, []))
+        self.assertEqual((rew_pe, pens_pe), (1.0, []))
+        self.assertEqual(compute_dr_grpo_group_advantages([rew_pft, rew_pe]), [0.0, 0.0])
+
+    def test_api_error_masking_and_think_stats(self) -> None:
+        from tau2_opd.env_wrapper import EpisodeResult
+        from tau2_opd.losses import compute_dr_grpo_group_advantages
+        from tau2_opd.trainer import classify_episode_failure, episode_think_stats
+
+        # 1. Prove transient user_sim_api_error episodes get 0.0 advantage and don't bias group mean
+        advs = compute_dr_grpo_group_advantages(
+            rewards=[1.0, 0.0, 0.0],
+            valid_mask=[True, True, False],
+        )
+        self.assertAlmostEqual(advs[0], 0.5, places=6)
+        self.assertAlmostEqual(advs[1], -0.5, places=6)
+        self.assertEqual(advs[2], 0.0)
+        ep_err = EpisodeResult(
+            task_id="t_err", domain="airline", reward=0.0, policy_text="",
+            turns=[], terminated_reason="user_sim_api_error",
+        )
+        self.assertEqual(classify_episode_failure(ep_err), "user_sim_api_error")
+
+        # 2. Verify live <think> telemetry helper tracks empty turns and character counts
+        ep_mix = EpisodeResult(
+            task_id="t_thk", domain="airline", reward=1.0, policy_text="",
+            turns=[
+                ChatTurn(role="assistant", content="<think>\n\n</think>\nChecking..."),
+                ChatTurn(role="assistant", content="<think>Verify round-trip legs</think>\nDone."),
+            ],
+        )
+        empty_t, chars_t, tot_t = episode_think_stats(ep_mix)
+        self.assertEqual((empty_t, chars_t, tot_t), (1, len("Verify round-trip legs"), 2))
+
+    def test_dr_grpo_length_unbiased_per_token_gradient(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        from tau2_opd.losses import compute_dapo_clipped_loss
+
+        # Prove constant/batch-mean token_norm_scale gives IDENTICAL per-token gradient
+        # magnitude on a short empty-<think> rollout (20 toks) vs. a deep-<think> rollout (160 toks),
+        # eliminating the 8x gradient boost that collapsed <think> in v7.
+        short_len, long_len = 20, 160
+        mean_scale = (short_len + long_len) / 2.0
+
+        s_lp = torch.zeros(short_len, requires_grad=True)
+        l_lp = torch.zeros(long_len, requires_grad=True)
+        s_loss, _ = compute_dapo_clipped_loss(
+            student_logprobs=s_lp,
+            old_logprobs=torch.zeros(short_len),
+            advantages=torch.full((short_len,), 0.5),
+            assistant_mask=torch.ones(short_len),
+            kl_ref_weight=0.0,
+            token_norm_scale=mean_scale,
+        )
+        l_loss, _ = compute_dapo_clipped_loss(
+            student_logprobs=l_lp,
+            old_logprobs=torch.zeros(long_len),
+            advantages=torch.full((long_len,), 0.5),
+            assistant_mask=torch.ones(long_len),
+            kl_ref_weight=0.0,
+            token_norm_scale=mean_scale,
+        )
+        s_loss.backward()
+        l_loss.backward()
+        self.assertAlmostEqual(
+            float(s_lp.grad[0].abs().item()),
+            float(l_lp.grad[0].abs().item()),
+            places=6,
+        )
 
     def test_sft_record_loader_filters_failures_and_guards_leakage(self) -> None:
         import importlib.util
@@ -1024,7 +1116,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         from tau2_opd.trainer import SingleGPUContinualTrainer, task_has_mutating_action
 
         cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "stage1_airline_grpo.yaml")
-        self.assertAlmostEqual(cfg.data.official_task_ratio, 0.67)
+        self.assertAlmostEqual(cfg.data.official_task_ratio, 0.50)
         self.assertTrue(cfg.loss.hint_distill_enabled)
         self.assertEqual(cfg.data.dev_probe_num_tasks, 6)
         self.assertEqual(cfg.data.dev_probe_synth_tasks, 6)
@@ -1064,11 +1156,11 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
             self.assertEqual(len(strainer.synthetic_tasks), 24)
             n_nonmut_dev = sum(1 for t in strainer.dev_tasks if not task_has_mutating_action(t))
             self.assertEqual(n_nonmut_dev, 6)
-            # Adaptive curriculum keeps 7/8 (87.5%) active at 1.50 and downweights 8/8 to 0.20
+            # Adaptive curriculum keeps 7/8 (87.5%) active at 2.50 and strongly downweights 8/8 to 0.05
             strainer.task_stats["synth_airline_0000"] = (7, 8)
             strainer.task_stats["synth_airline_0001"] = (8, 8)
-            self.assertAlmostEqual(strainer._task_sampling_weight({"id": "synth_airline_0000"}), 1.50)
-            self.assertAlmostEqual(strainer._task_sampling_weight({"id": "synth_airline_0001"}), 0.20)
+            self.assertAlmostEqual(strainer._task_sampling_weight({"id": "synth_airline_0000"}), 2.50)
+            self.assertAlmostEqual(strainer._task_sampling_weight({"id": "synth_airline_0001"}), 0.05)
             tasks = [{"id": str(i)} for i in range(20)] + [
                 {"id": f"synth_airline_{i:04d}"} for i in range(30)
             ]
@@ -1404,8 +1496,8 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
             self.assertEqual(dev_ids & {t["id"] for t in trainer.train_tasks}, set())
             trainer.task_stats["synth_airline_0000"] = (4, 4)  # mastered
             trainer.task_stats["synth_airline_0001"] = (1, 4)  # active Goldilocks
-            self.assertAlmostEqual(trainer._task_sampling_weight({"id": "synth_airline_0000"}), 0.20)
-            self.assertAlmostEqual(trainer._task_sampling_weight({"id": "synth_airline_0001"}), 1.50)
+            self.assertAlmostEqual(trainer._task_sampling_weight({"id": "synth_airline_0000"}), 0.05)
+            self.assertAlmostEqual(trainer._task_sampling_weight({"id": "synth_airline_0001"}), 2.50)
             self.assertAlmostEqual(trainer._task_sampling_weight({"id": "synth_airline_0002"}), 1.00)
 
     def test_v3_stratified_dev_loop_guard_forced_think_and_streaming_hints(self) -> None:

@@ -28,6 +28,7 @@ import gc
 import json
 import math
 import random
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -92,6 +93,27 @@ def episode_forced_close_think_count(ep: EpisodeResult) -> Tuple[int, int]:
             if bool(getattr(t, "forced_close_think", False)):
                 forced += 1
     return forced, total
+
+
+_THINK_CONTENT_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL)
+
+
+def episode_think_stats(ep: EpisodeResult) -> Tuple[int, int, int]:
+    """Return (empty_think_turns, total_think_chars, total_assistant_turns) for `<think>` monitoring."""
+    empty = 0
+    total_chars = 0
+    total = 0
+    for t in ep.turns:
+        if t.role != "assistant":
+            continue
+        total += 1
+        m = _THINK_CONTENT_RE.search(str(t.content or ""))
+        if m:
+            inner = m.group(1).strip()
+            total_chars += len(inner)
+            if not inner:
+                empty += 1
+    return empty, total_chars, total
 
 
 def task_has_mutating_action(task: Dict[str, Any]) -> bool:
@@ -211,6 +233,8 @@ def classify_episode_failure(ep: EpisodeResult) -> str:
     """Deterministic root-cause category for any episode (zero API calls)."""
     if ep.reward > 0.5:
         return "pass"
+    if ep.terminated_reason == "user_sim_api_error":
+        return "user_sim_api_error"
     if ep.terminated_reason == "context_limit":
         return "context_limit"
     if ep.terminated_reason == "max_turns":
@@ -851,6 +875,8 @@ class SingleGPUContinualTrainer:
         n_ctx = sum(1 for e in dev_eps if e.terminated_reason == "context_limit")
         miss_t = 0
         forced_t = 0
+        empty_t = 0
+        thk_chars_t = 0
         tot_t = 0
         per_task_pass: Dict[str, int] = {}
         fail_causes: Dict[str, int] = {}
@@ -861,8 +887,11 @@ class SingleGPUContinualTrainer:
         for idx, e in enumerate(dev_eps):
             m, t = episode_missing_close_think_count(e)
             f_thk, _ = episode_forced_close_think_count(e)
+            emp_t, chars_t, _ = episode_think_stats(e)
             miss_t += m
             forced_t += f_thk
+            empty_t += emp_t
+            thk_chars_t += chars_t
             tot_t += t
             tid = str(e.task_id)
             ep_ok = int(e.reward > 0.5)
@@ -914,6 +943,8 @@ class SingleGPUContinualTrainer:
         max_turns_rate = n_max_turns / n_eps
         miss_rate = miss_t / max(1, tot_t)
         forced_rate = forced_t / max(1, tot_t)
+        empty_think_rate = empty_t / max(1, tot_t)
+        avg_think_chars = thk_chars_t / max(1, tot_t)
         # Composite dev score balances pass@1 (75%) and pass^k consistency (25%)
         composite_dev = 0.75 * pass_at_1 + 0.25 * pass_pow_k
         score = (round(composite_dev, 6), round(pass_at_1, 6), round(-miss_rate, 6))
@@ -953,6 +984,8 @@ class SingleGPUContinualTrainer:
             "dev_assistant_turns": float(tot_t),
             "dev_missing_close_think_rate": miss_rate,
             "dev_forced_close_think_rate": forced_rate,
+            "dev_avg_think_chars": avg_think_chars,
+            "dev_empty_think_rate": empty_think_rate,
             "per_task_pass": per_task_pass,
             "fail_causes": fail_causes,
             "best_dev_composite": self.best_dev_score[0],
@@ -971,7 +1004,8 @@ class SingleGPUContinualTrainer:
             f"dev_pass^{trials}={pass_pow_k * 100:.1f}% "
             f"max_turns={n_max_turns}/{len(dev_eps)} ctx={n_ctx} "
             f"missing_</think>={miss_t}/{tot_t} ({miss_rate * 100:.1f}%) "
-            f"forced_</think>={forced_t}/{tot_t} ({forced_rate * 100:.1f}%) | "
+            f"forced_</think>={forced_t}/{tot_t} ({forced_rate * 100:.1f}%) "
+            f"avg_thk={avg_think_chars:.0f}c empty_thk={empty_think_rate * 100:.1f}% | "
             f"best={self.best_dev_score[1] * 100:.1f}%@step{self.best_dev_step}{tag}\n"
             f"    per_task=[{per_task_str}] | fail_causes={fail_causes}",
             flush=True,
@@ -1026,8 +1060,11 @@ class SingleGPUContinualTrainer:
         failed_keys: List[Tuple[int, int]] = []
 
         for g_idx, group in enumerate(domain_groups):
-            rewards = [ep.reward for ep in group]
-            if should_skip_group_for_all_pass(
+            valid_indices = [
+                i for i, ep in enumerate(group) if ep.terminated_reason != "user_sim_api_error"
+            ]
+            rewards = [group[i].reward for i in valid_indices]
+            if not rewards or should_skip_group_for_all_pass(
                 rewards, self.cfg.loss.skip_all_pass_groups
             ):
                 continue
@@ -1037,7 +1074,7 @@ class SingleGPUContinualTrainer:
                     continue  # Mixed group: Dr.GRPO already has variance!
                 # Pick cleanest (shortest non-context-limit) failure as representative
                 cand_indices = sorted(
-                    range(len(group)),
+                    valid_indices,
                     key=lambda i: (
                         group[i].terminated_reason == "context_limit",
                         group[i].num_assistant_turns,
@@ -1089,26 +1126,35 @@ class SingleGPUContinualTrainer:
         active_items: List[Tuple[Any, ...]] = []
         shaped_penalty_count = 0
         for g_idx, group in enumerate(domain_groups):
-            raw_rewards = [ep.reward for ep in group]
-            if should_skip_group_for_all_pass(
-                raw_rewards, self.cfg.loss.skip_all_pass_groups
+            valid_mask = [ep.terminated_reason != "user_sim_api_error" for ep in group]
+            valid_raw_rewards = [ep.reward for ep, ok in zip(group, valid_mask) if ok]
+            if not valid_raw_rewards or should_skip_group_for_all_pass(
+                valid_raw_rewards, self.cfg.loss.skip_all_pass_groups
             ):
                 continue
             shaped_rewards: List[float] = []
-            for ep in group:
+            for ep, ok in zip(group, valid_mask):
+                if not ok:
+                    shaped_rewards.append(0.0)
+                    continue
                 s_rew, pens = compute_shaped_episode_reward(
                     ep,
                     enabled=self.cfg.loss.shaping_enabled,
                     penalty_dropped_rt_legs=self.cfg.loss.penalty_dropped_rt_legs,
                     penalty_spurious_mutation=self.cfg.loss.penalty_spurious_mutation,
+                    penalty_missed_mutation=self.cfg.loss.penalty_missed_mutation,
                     penalty_runaway_think=self.cfg.loss.penalty_runaway_think,
                     penalty_placeholder_args=self.cfg.loss.penalty_placeholder_args,
                 )
                 shaped_rewards.append(s_rew)
                 if pens:
                     shaped_penalty_count += 1
-            grpo_advs = compute_dr_grpo_group_advantages(shaped_rewards)
+            grpo_advs = compute_dr_grpo_group_advantages(
+                shaped_rewards, valid_mask=valid_mask
+            )
             for r_idx, ep in enumerate(group):
+                if not valid_mask[r_idx]:
+                    continue
                 student_traj = build_masked_trajectory(
                     ep.turns, self.tokenizer, max_seq_len=self.cfg.model.max_seq_len
                 )
@@ -1273,6 +1319,21 @@ class SingleGPUContinualTrainer:
 
         did_step = False
         kl_w = float(self.current_kl_weight)
+        # True Dr.GRPO batch-mean token scale: every token across short empty-<think>
+        # and deep-<think> trajectories carries equal per-token gradient weight!
+        token_norm_scale: Optional[float] = None
+        if bool(self.cfg.loss.dr_grpo_length_unbiased) and scored_domain:
+            active_tok_counts = [
+                sum(
+                    1
+                    for m, a in zip(it["traj"].assistant_mask, it["advantages"])
+                    if m and abs(a) > 1e-8
+                )
+                for it in scored_domain
+            ]
+            nonzero_counts = [c for c in active_tok_counts if c > 0]
+            if nonzero_counts:
+                token_norm_scale = max(1.0, sum(nonzero_counts) / len(nonzero_counts))
         for _epoch in range(ppo_epochs):
             self.optimizer.zero_grad(set_to_none=True)
             epoch_domain_loss = 0.0
@@ -1317,6 +1378,7 @@ class SingleGPUContinualTrainer:
                     positive_sft_weight=epoch_pos_sft_w,
                     is_positive_example=bool(item.get("is_pass", False)),
                     normalize_by_active_tokens=self.cfg.loss.normalize_by_active_tokens,
+                    token_norm_scale=token_norm_scale,
                 )
                 (loss / n_domain_active).backward()
                 epoch_had_grad = True
@@ -1418,19 +1480,27 @@ class SingleGPUContinualTrainer:
             )
 
         all_eps = [ep for grp in domain_groups for ep in grp]
-        all_rewards = [ep.reward for ep in all_eps]
+        valid_eps = [ep for ep in all_eps if ep.terminated_reason != "user_sim_api_error"]
+        eval_eps_for_metrics = valid_eps if valid_eps else all_eps
+        all_rewards = [ep.reward for ep in eval_eps_for_metrics]
         pass_rate = sum(all_rewards) / max(1, len(all_rewards))
         max_turns_rate = sum(
-            1 for ep in all_eps if ep.terminated_reason == "max_turns"
-        ) / max(1, len(all_eps))
+            1 for ep in eval_eps_for_metrics if ep.terminated_reason == "max_turns"
+        ) / max(1, len(eval_eps_for_metrics))
+        api_err_count = len(all_eps) - len(valid_eps)
         miss_t = 0
         forced_t = 0
+        empty_t = 0
+        thk_chars_t = 0
         tot_t = 0
-        for ep in all_eps:
+        for ep in eval_eps_for_metrics:
             m, t = episode_missing_close_think_count(ep)
             f_thk, _ = episode_forced_close_think_count(ep)
+            emp_t, chars_t, _ = episode_think_stats(ep)
             miss_t += m
             forced_t += f_thk
+            empty_t += emp_t
+            thk_chars_t += chars_t
             tot_t += t
         replay_pass_rate = (
             sum(ep.reward for ep in replay_eps) / len(replay_eps)
@@ -1445,6 +1515,9 @@ class SingleGPUContinualTrainer:
             "max_turns_rate": max_turns_rate,
             "missing_close_think_rate": miss_t / max(1, tot_t),
             "forced_close_think_rate": forced_t / max(1, tot_t),
+            "avg_think_chars": thk_chars_t / max(1, tot_t),
+            "empty_think_rate": empty_t / max(1, tot_t),
+            "api_error_eps": float(api_err_count),
             "replay_airline_pass_at_1": replay_pass_rate,
             "domain_loss": domain_loss_sum / n_domain_updates if scored_domain else 0.0,
             "hint_loss": hint_loss_sum / n_hint_updates if scored_hint_wins else 0.0,
@@ -1528,8 +1601,8 @@ class SingleGPUContinualTrainer:
             return 1.0
         rate = passes / attempts
         if rate >= 0.999:
-            return 0.20  # Mastered (100% pass, e.g. 4/4 or 8/8) -> downweight to avoid zero-gradient waste
-        return 1.50  # Active learning band (0%..87.5%, e.g. 0/8..7/8)
+            return 0.05  # Mastered (100% pass, e.g. 8/8) -> strongly downweight to eliminate zero-gradient waste
+        return 2.50  # Active learning band (0%..87.5%, e.g. 0/8..7/8)
 
     def _weighted_sample(self, pool: Sequence[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
         k = min(k, len(pool))
@@ -1666,11 +1739,12 @@ class SingleGPUContinualTrainer:
 
             self.step += 1
             for g_idx, group in enumerate(domain_groups):
-                if group:
-                    tid = str(group[0].task_id)
+                valid_group = [ep for ep in group if ep.terminated_reason != "user_sim_api_error"]
+                if valid_group:
+                    tid = str(valid_group[0].task_id)
                     prev_p, prev_n = self.task_stats.get(tid, (0, 0))
-                    g_pass = sum(1 for ep in group if ep.reward > 0.5)
-                    self.task_stats[tid] = (prev_p + g_pass, prev_n + len(group))
+                    g_pass = sum(1 for ep in valid_group if ep.reward > 0.5)
+                    self.task_stats[tid] = (prev_p + g_pass, prev_n + len(valid_group))
                 group_crit = next(
                     (
                         critiques[(g_idx, r_i)]
@@ -1691,19 +1765,25 @@ class SingleGPUContinualTrainer:
             with self.metrics_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(metrics) + "\n")
 
+            api_err_tag = (
+                f" api_err={int(metrics['api_error_eps'])}"
+                if int(metrics.get("api_error_eps", 0)) > 0
+                else ""
+            )
             print(
                 f"[{self.cfg.stage_name}] step={self.step}/{self.cfg.optim.total_steps} "
                 f"pass@1={metrics['domain_pass_at_1']:.3f} "
                 f"max_t={metrics['max_turns_rate']:.2f} "
                 f"miss_thk={metrics['missing_close_think_rate']:.2f} "
                 f"frc_thk={metrics['forced_close_think_rate']:.2f} "
+                f"thk={metrics.get('avg_think_chars', 0.0):.0f}c/{metrics.get('empty_think_rate', 0.0) * 100:.0f}%emp "
                 f"hint_solve={int(metrics['hint_solved_tasks'])}/{int(metrics['zero_fail_tasks'])} "
                 f"hint_loss={metrics['hint_loss']:.3f} "
                 f"sh_pen={int(metrics.get('shaped_penalties', 0))} "
                 f"kl_ref={metrics['kl_ref']:.4f} "
                 f"kl_w={metrics.get('kl_ref_weight', self.current_kl_weight):.4f} "
                 f"clip={metrics['clip_fraction']:.3f} "
-                f"critiques={int(metrics['num_critiques'])}",
+                f"critiques={int(metrics['num_critiques'])}{api_err_tag}",
                 flush=True,
             )
 

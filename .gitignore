@@ -14,6 +14,7 @@ __pycache__/
 data/
 dist/
 checkpoints/
+logs_*/
 *.jsonl
 
 # macOS

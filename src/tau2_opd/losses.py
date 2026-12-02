@@ -62,18 +62,21 @@ def compute_shaped_episode_reward(
     ep: Any,
     enabled: bool = True,
     penalty_dropped_rt_legs: float = 0.50,
-    penalty_spurious_mutation: float = 0.50,
-    penalty_runaway_think: float = 0.30,
+    penalty_spurious_mutation: float = 0.25,
+    penalty_missed_mutation: float = 0.25,
+    penalty_runaway_think: float = 0.15,
     penalty_placeholder_args: float = 0.20,
 ) -> Tuple[float, List[str]]:
     """Deterministic verifier-shaped reward for Dr.GRPO advantages ONLY.
 
-    Leaves raw `ep.reward` untouched for logging/pass@1/skip_all_pass_groups while
-    giving Dr.GRPO crisp negative separation on high-impact policy & format failures:
+    ALL penalties apply ONLY to failed episodes (`base_reward <= 0.5`) so passing
+    trajectories NEVER get punished for deep `<think>` reasoning (preventing
+    empty-`<think>` reward hacking).
       1. Dropped round-trip legs in `update_reservation_flights` (-0.50)
-      2. Spurious `send_certificate` OR mutating on a refusal/no-mutation task (-0.50)
-      3. Forced-close or missing `</think>` on any assistant turn (-0.30)
-      4. Placeholder tool arguments (e.g. `"user_id"`, `"<reservation_id>"`) (-0.20)
+      2. Spurious `send_certificate` OR mutating on a refusal/no-mutation task (-0.25)
+      3. Missed mutation: required a mutating tool, executed zero mutating tools (-0.25)
+      4. Malformed unclosed `<think>` (missing `</think>`) on a failed episode (-0.15)
+      5. Placeholder tool arguments (e.g. `"user_id"`, `"<reservation_id>"`) (-0.20)
     """
     base_reward = float(ep.reward)
     if not enabled:
@@ -123,35 +126,40 @@ def compute_shaped_episode_reward(
             shaped -= float(penalty_dropped_rt_legs)
             penalties.append("dropped_roundtrip_legs")
 
-    # 2. Spurious send_certificate OR mutating on a refusal/non-mutating task
-    if penalty_spurious_mutation > 0.0 and base_reward <= 0.5:
+    # 2 & 3. Symmetric mutation shaping on failed episodes (spurious vs. missed mutation)
+    if base_reward <= 0.5 and (
+        penalty_spurious_mutation > 0.0 or penalty_missed_mutation > 0.0
+    ):
         exp_names = [str(a.get("name", "")) for a in expected_actions]
         exec_names = [str(a.get("name", "")) for a in executed_actions]
         spurious_cert = "send_certificate" in exec_names and "send_certificate" not in exp_names
         exp_has_mut = any(n in _SHAPING_MUTATING_TOOLS for n in exp_names)
         exec_has_mut = any(n in _SHAPING_MUTATING_TOOLS for n in exec_names)
         illegal_mut_on_refusal = (not exp_has_mut) and exec_has_mut
-        if spurious_cert or illegal_mut_on_refusal:
+        if penalty_spurious_mutation > 0.0 and (spurious_cert or illegal_mut_on_refusal):
             shaped -= float(penalty_spurious_mutation)
             penalties.append(
                 "spurious_send_certificate" if spurious_cert else "mutation_on_refusal"
             )
+        elif penalty_missed_mutation > 0.0 and exp_has_mut and (not exec_has_mut):
+            shaped -= float(penalty_missed_mutation)
+            penalties.append("missed_mutation")
 
-    # 3. Runaway thinking (forced_close_think or missing </think>) — applies to any episode
-    if penalty_runaway_think > 0.0:
-        has_runaway_think = False
+    # 4. Malformed unclosed <think> (missing </think>) — ONLY on failed episodes!
+    # Never penalize passing rollouts or normal forced_close_think, or RL reward-hacks
+    # <think> into empty `<think>\n\n</think>`.
+    if penalty_runaway_think > 0.0 and base_reward <= 0.5:
+        has_missing_close_think = False
         for t in getattr(ep, "turns", None) or []:
             if getattr(t, "role", None) != "assistant":
                 continue
             content = str(getattr(t, "content", ""))
-            if bool(getattr(t, "forced_close_think", False)) or (
-                "<think>" in content and "</think>" not in content
-            ):
-                has_runaway_think = True
+            if "<think>" in content and "</think>" not in content:
+                has_missing_close_think = True
                 break
-        if has_runaway_think:
+        if has_missing_close_think:
             shaped -= float(penalty_runaway_think)
-            penalties.append("runaway_think")
+            penalties.append("missing_close_think")
 
     # 4. Placeholder tool arguments
     if penalty_placeholder_args > 0.0 and base_reward <= 0.5:
@@ -166,16 +174,26 @@ def compute_shaped_episode_reward(
     return shaped, penalties
 
 
-def compute_dr_grpo_group_advantages(rewards: Sequence[float]) -> List[float]:
+def compute_dr_grpo_group_advantages(
+    rewards: Sequence[float],
+    valid_mask: Optional[Sequence[bool]] = None,
+) -> List[float]:
     """Dr.GRPO mean-centered group advantage (avoids std-division noise spikes).
 
-    Returns r_i - mean(r). When all rollouts in a group fail (0/4), returns
-    [0.0, 0.0, 0.0, 0.0] so Frontier-Guided OPSD still drives learning cleanly.
+    Returns r_i - mean(r). When `valid_mask` is supplied (e.g., to exclude rollouts
+    aborted by transient Gemini 504 user-simulator timeouts), the group mean is
+    computed strictly over valid rollouts and invalid rollouts receive 0.0 advantage.
     """
     if not rewards:
         return []
-    mean_r = sum(rewards) / len(rewards)
-    return [float(r) - mean_r for r in rewards]
+    if valid_mask is None:
+        mean_r = sum(rewards) / len(rewards)
+        return [float(r) - mean_r for r in rewards]
+    valid_rewards = [float(r) for r, ok in zip(rewards, valid_mask) if ok]
+    if len(valid_rewards) < 2:
+        return [0.0 for _ in rewards]
+    mean_r = sum(valid_rewards) / len(valid_rewards)
+    return [float(r) - mean_r if ok else 0.0 for r, ok in zip(rewards, valid_mask)]
 
 
 def compute_hybrid_token_advantages(
@@ -507,23 +525,32 @@ def compute_dapo_clipped_loss(
     positive_sft_weight: float = 0.0,
     is_positive_example: bool = False,
     normalize_by_active_tokens: bool = True,
+    token_norm_scale: Optional[float] = None,
 ) -> Tuple[Any, LossBreakdown]:
     """Compute asymmetric DAPO-clipped policy loss + positive NLL anchor + ref KL.
 
-    - When `normalize_by_active_tokens=True`, the clipped policy loss is divided by the
-      count of masked tokens that actually carry non-zero advantage (so post-error gated
-      OPSD turns are not diluted 3-5x by zero-advantage earlier turns).
+    - When `token_norm_scale` is provided (true Dr.GRPO constant/batch-mean token
+      scaling), `policy_loss` divides by `token_norm_scale` instead of each
+      episode's own token length. This eliminates the 5-10x per-token gradient
+      amplification that causes short empty-`<think>` trajectories to collapse CoT.
+    - When `token_norm_scale is None` and `normalize_by_active_tokens=True`, divides
+      by the episode's own active token count (legacy per-sequence normalization).
     - When `is_positive_example=True` and `positive_sft_weight > 0`, adds a mild NLL
       self-imitation anchor `-positive_sft_weight * mean(log p_student)` on passing
-      rollouts (including 4/4 all-pass groups) to reinforce winning multi-turn tool chains
-      and prevent negative-gradient probability leakage.
+      rollouts.
     """
     import torch
 
     mask = assistant_mask.float()
     denom = mask.sum().clamp(min=1.0)
 
-    if normalize_by_active_tokens:
+    if token_norm_scale is not None and float(token_norm_scale) > 0.0:
+        policy_denom = torch.tensor(
+            float(token_norm_scale),
+            device=student_logprobs.device,
+            dtype=torch.float32,
+        )
+    elif normalize_by_active_tokens:
         active_mask = mask * (advantages.abs() > 1e-8).float()
         active_count = active_mask.sum()
         policy_denom = active_count.clamp(min=1.0) if float(active_count.item()) > 0.0 else denom
