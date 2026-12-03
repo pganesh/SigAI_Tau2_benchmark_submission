@@ -44,12 +44,19 @@ Check for:
      --max-concurrency 16 --prune-in-place
    ```
 
-## 3. Strict Pre-Deploy Coverage Gate & Unit Tests
+## 3. Strict Pre-Deploy Coverage, Per-Record Compliance Audit & Unit Tests
 ```bash
 TAU2_DATA_DIR=.tools/tau2_data .venv/bin/python scripts/audit_dataset_coverage.py \
-  --domain airline --input data/airline_synth_only_train.json --strict
+  --domain airline --input data/airline_train_hard_v9.json --strict
 PYTHONPATH=src .venv/bin/pytest -v
 ```
+Verify **every** synthetic record passes the automated per-record compliance audit built into `audit_dataset_coverage.py` (and spot-check generated Goal-Only & multi-payment records directly):
+- Zero raw `payment_id`s, target `HAT###` flight numbers, `communicate_info` answers, or Turn-1 implicit workaround leaks (`upgrade`/`cabin`/`economy`/`cancel`/`rebook`/`insurance`/`bags` in `reason_for_call`).
+- Zero ambiguous multi-gift-card / multi-certificate payment splits or single-method gift-card updates (explicit `"largest balance first"` / `"all of your gift cards"` tie-breaking whenever `>=2` gift cards exist).
+- Zero RL/rubric meta-language (`"proactively suggests"`, `"merely says"`, `"without offering a solution"`).
+- Zero brittle Turn-1 instant-quit on mutating tasks (must allow a 1-turn nudge or official conditional fallback).
+- Concise, natural official-style `reason_for_call` + persona diversity.
+
 For Stage 2 Telecom, also run `--domain telecom --input data/telecom_train_augmented.json` and check fault-depth (`>=6` actions) and issue-category balance.
 
 ## 4. Rebuild & Verify Colab Bundle

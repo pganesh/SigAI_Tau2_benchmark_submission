@@ -1775,6 +1775,89 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
                 n_nonmut = sum(1 for t in batch if not task_has_mutating_action(t))
                 self.assertGreaterEqual(n_nonmut, 2)
 
+    def test_payment_split_unambiguous_tie_breaking_and_turn1_leak_guards(self) -> None:
+        from tau2_opd.data_gen import (
+            _compute_payment_split,
+            _describe_payment_method,
+            _pick_update_payment_id,
+            has_leaked_synthetic_clues,
+        )
+
+        # Case 1: 2 distinct gift cards, partial drain -> MUST specify "largest balance first"
+        user_distinct = {
+            "payment_methods": {
+                "gift_card_1": {"id": "gift_card_1", "source": "gift_card", "amount": 267},
+                "gift_card_2": {"id": "gift_card_2", "source": "gift_card", "amount": 150},
+                "credit_card_1": {"id": "credit_card_1", "source": "credit_card", "brand": "visa", "last_four": "1234"},
+            }
+        }
+        split_partial = _compute_payment_split(user_distinct, 339, use_cert=False, use_gc=True)
+        self.assertIsNotNone(split_partial)
+        assert split_partial is not None
+        payments, cc_amt, desc = split_partial
+        self.assertEqual(cc_amt, 0)
+        self.assertEqual(payments, [{"payment_id": "gift_card_1", "amount": 267}, {"payment_id": "gift_card_2", "amount": 72}])
+        self.assertIn("largest balance first", desc)
+
+        # Case 2: 2 gift cards, BOTH fully drained + CC -> order doesn't matter ("all of your gift cards")
+        split_full = _compute_payment_split(user_distinct, 500, use_cert=False, use_gc=True)
+        self.assertIsNotNone(split_full)
+        assert split_full is not None
+        self.assertIn("all of your gift cards", split_full[2])
+
+        # Case 3: 2 TIED gift cards, partial drain -> returns None (prevents ambiguous DB hash!)
+        user_tied = {
+            "payment_methods": {
+                "gift_card_a": {"id": "gift_card_a", "source": "gift_card", "amount": 200},
+                "gift_card_b": {"id": "gift_card_b", "source": "gift_card", "amount": 200},
+                "credit_card_1": {"id": "credit_card_1", "source": "credit_card", "brand": "visa", "last_four": "4321"},
+            }
+        }
+        self.assertIsNone(_compute_payment_split(user_tied, 250, use_cert=False, use_gc=True))
+        # Tied GCs for single-payment update fall back to credit card (unique!)
+        self.assertEqual(_pick_update_payment_id(user_tied, 100), "credit_card_1")
+        # Distinct GCs for single-payment update pick largest and describe it unambiguously
+        self.assertEqual(_pick_update_payment_id(user_distinct, 100), "gift_card_1")
+        self.assertEqual(_describe_payment_method(user_distinct, "gift_card_1"), "your gift card with the largest balance")
+        self.assertEqual(_describe_payment_method(user_distinct, "gift_card_2"), "your gift card with the smallest balance")
+
+        # Case 4: Turn-1 implicit workaround leaks blocked in reason_for_call
+        leaks_ins = has_leaked_synthetic_clues(
+            instructions={
+                "reason_for_call": "Due to a medical issue, I want to change LAX->CLT to LAX->DFW. I bought travel insurance for the original trip.",
+                "known_info": "Sofia Anderson",
+                "task_instructions": "Ask for cheapest nonstop.",
+            },
+            actions=[],
+            communicate_info=[],
+            slot_type="cancel_insured_and_rebook_dest_change",
+        )
+        self.assertTrue(any("insurance" in v for v in leaks_ins))
+
+        leaks_bags = has_leaked_synthetic_clues(
+            instructions={
+                "reason_for_call": "I want to change my trip to DFW with no checked bags.",
+                "known_info": "Sofia Anderson",
+                "task_instructions": "Ask for cheapest nonstop.",
+            },
+            actions=[],
+            communicate_info=[],
+            slot_type="cancel_insured_and_rebook_dest_change",
+        )
+        self.assertTrue(any("checked bag" in v for v in leaks_bags))
+
+        leaks_econ = has_leaked_synthetic_clues(
+            instructions={
+                "reason_for_call": "Please switch my flight to the cheapest economy nonstop on May 22.",
+                "known_info": "John Doe",
+                "task_instructions": "Confirm when asked.",
+            },
+            actions=[],
+            communicate_info=[],
+            slot_type="basic_economy_upgrade_then_modify",
+        )
+        self.assertTrue(any("economy" in v for v in leaks_econ))
+
 
 if __name__ == "__main__":
     unittest.main()

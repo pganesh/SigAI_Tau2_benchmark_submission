@@ -24,7 +24,184 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from tau2_opd.data_gen import assert_no_holdout_leakage, ensure_tau2_data_dir, load_tasks_json
+from tau2_opd.data_gen import (
+    assert_no_holdout_leakage,
+    ensure_tau2_data_dir,
+    has_leaked_synthetic_clues,
+    load_tasks_json,
+)
+
+_RUBRIC_META_PHRASES = (
+    "proactively suggests",
+    "proactively proposes",
+    "proactively offer",
+    "merely says",
+    "without offering a solution",
+    "without proactively",
+)
+
+_TIE_BREAK_KEYWORDS = (
+    "largest",
+    "biggest",
+    "highest",
+    "smallest",
+    "lowest",
+    "most balance",
+    "least balance",
+    "$",
+)
+
+_NUDGE_KEYWORDS = (
+    "ask once",
+    "other way",
+    "another way",
+    "any other option",
+    "if they still",
+    "still offer no",
+    "still says",
+    "after asking",
+)
+
+
+def _infer_slot_type(task: Dict[str, Any]) -> str:
+    """Extract slot_type prefix from synthetic task description.relevant_policies (`<slot_type>: ...`)."""
+    desc = task.get("description") or {}
+    for field in ("relevant_policies", "notes"):
+        val = str(desc.get(field) or "")
+        if ":" in val:
+            prefix = val.split(":", 1)[0].strip()
+            if re.fullmatch(r"[a-z0-9_]+", prefix) and not prefix.startswith("synthetic_official_dist"):
+                return prefix
+    return ""
+
+
+def audit_airline_synthetic_records(
+    synth_tasks: List[Dict[str, Any]],
+    all_res: Dict[str, Any],
+    all_users: Dict[str, Any],
+) -> Tuple[List[str], List[str]]:
+    """Per-record compliance audit checking every synthetic Airline task against all data-quality invariants:
+      1. Zero clue leaks (raw payment_ids, target HAT### flights, communicate_info answers, Turn-1 workaround leaks).
+      2. Zero ambiguous multi-gift-card / multi-certificate payment splits or single-method gift-card updates.
+      3. Zero RL/rubric meta-language ('proactively suggests', 'merely says', 'without offering a solution').
+      4. Zero brittle Turn-1 instant-quit on mutation tasks (must allow a 1-turn nudge or official conditional fallback).
+      5. Concise official-style `reason_for_call` (warn if >420 chars).
+    """
+    failures: List[str] = []
+    warnings: List[str] = []
+    stats: Counter[str] = Counter()
+
+    for t in synth_tasks:
+        tid = str(t.get("id", "unknown"))
+        slot_type = _infer_slot_type(t)
+        us = t.get("user_scenario") or {}
+        inst = us.get("instructions") or {}
+        rfc = str(inst.get("reason_for_call") or "")
+        ti = str(inst.get("task_instructions") or "")
+        full_text = f"{rfc}\n{ti}\n{inst.get('known_info', '')}".lower()
+        ec = t.get("evaluation_criteria") or {}
+        acts = ec.get("actions") or []
+        comm = ec.get("communicate_info") or []
+        mut_acts = [a for a in acts if str(a.get("name", "")) in _AIRLINE_MUTATING_TOOLS]
+
+        # 1. Clue + Turn-1 workaround leak guard
+        leaks = has_leaked_synthetic_clues(
+            instructions=inst,
+            actions=acts,
+            communicate_info=comm,
+            reservations_db=all_res,
+            slot_type=slot_type,
+        )
+        if leaks:
+            stats["clue_or_workaround_leak"] += 1
+            failures.append(f"[{tid} / {slot_type}] clue/workaround leak: {leaks}")
+
+        # 2. Ambiguous gift-card / certificate payment split or update guard
+        for act in acts:
+            aname = str(act.get("name", ""))
+            args = act.get("arguments") or {}
+            uid = str(args.get("user_id") or "")
+            if not uid and args.get("reservation_id") in all_res:
+                uid = str(all_res[args["reservation_id"]].get("user_id") or "")
+            user = all_users.get(uid) or {}
+            pms = user.get("payment_methods") or {}
+            gcs = [p for p in pms.values() if p.get("source") == "gift_card" and float(p.get("amount", 0)) > 0]
+            certs = [p for p in pms.values() if p.get("source") == "certificate" and float(p.get("amount", 0)) > 0]
+
+            if aname == "book_reservation":
+                used_pms = args.get("payment_methods") or []
+                used_gc_map = {
+                    str(p.get("payment_id")): float(p.get("amount", 0))
+                    for p in used_pms
+                    if str(p.get("payment_id", "")).startswith("gift_card_")
+                }
+                if used_gc_map and len(gcs) >= 2:
+                    all_drained = (
+                        len(used_gc_map) == len(gcs)
+                        and all(used_gc_map.get(str(g["id"]), 0) >= float(g["amount"]) for g in gcs)
+                    )
+                    if not all_drained:
+                        if not any(k in full_text for k in _TIE_BREAK_KEYWORDS):
+                            stats["ambiguous_gc_split"] += 1
+                            failures.append(
+                                f"[{tid} / {slot_type}] ambiguous partial multi-GC split "
+                                f"(user has {len(gcs)} GCs, not all drained, prompt lacks ordering tie-break)"
+                            )
+                used_certs = [
+                    str(p.get("payment_id"))
+                    for p in used_pms
+                    if str(p.get("payment_id", "")).startswith("certificate_")
+                ]
+                if used_certs and len(certs) >= 2:
+                    if not any(k in full_text for k in _TIE_BREAK_KEYWORDS):
+                        stats["ambiguous_cert_pick"] += 1
+                        failures.append(
+                            f"[{tid} / {slot_type}] ambiguous multi-certificate choice "
+                            f"(user has {len(certs)} certs, prompt lacks tie-break)"
+                        )
+            elif aname in ("update_reservation_flights", "update_reservation_baggages"):
+                pid = str(args.get("payment_id") or "")
+                # Ignore refunds to original reservation payment_id
+                rid = str(args.get("reservation_id") or "")
+                orig_pay_id = ""
+                if rid in all_res and (all_res[rid].get("payment_history") or []):
+                    orig_pay_id = str(all_res[rid]["payment_history"][0].get("payment_id") or "")
+                if pid.startswith("gift_card_") and len(gcs) >= 2 and pid != orig_pay_id:
+                    if not any(k in full_text for k in _TIE_BREAK_KEYWORDS) and "original" not in full_text:
+                        stats["ambiguous_gc_update"] += 1
+                        failures.append(
+                            f"[{tid} / {slot_type}] ambiguous single-GC update "
+                            f"(user has {len(gcs)} GCs, prompt lacks tie-break)"
+                        )
+
+        # 3. Rubric / RL meta-language check
+        meta_hits = [p for p in _RUBRIC_META_PHRASES if p in full_text]
+        if meta_hits:
+            stats["rubric_meta_language"] += 1
+            failures.append(f"[{tid} / {slot_type}] rubric meta-language in instructions: {meta_hits}")
+
+        # 4. Brittle Turn-1 instant-quit check on mutating tasks
+        if mut_acts and ("accept the refusal and end" in full_text or ("refusal" in full_text and "end the call" in full_text)):
+            if not any(k in full_text for k in _NUDGE_KEYWORDS):
+                stats["brittle_instant_quit"] += 1
+                failures.append(
+                    f"[{tid} / {slot_type}] brittle Turn-1 instant-quit on mutating task without 1-turn nudge"
+                )
+
+        # 5. Concise official-style reason_for_call check
+        if len(rfc) > 420:
+            stats["verbose_reason_for_call"] += 1
+            warnings.append(f"[{tid} / {slot_type}] verbose reason_for_call ({len(rfc)} chars > 420)")
+
+    print(
+        f"\nPer-record synthetic compliance audit ({len(synth_tasks)} records checked): "
+        f"leaks={stats['clue_or_workaround_leak']}, "
+        f"ambiguous_pay={stats['ambiguous_gc_split'] + stats['ambiguous_cert_pick'] + stats['ambiguous_gc_update']}, "
+        f"rubric_meta={stats['rubric_meta_language']}, "
+        f"brittle_quit={stats['brittle_instant_quit']}, "
+        f"verbose_rfc={stats['verbose_reason_for_call']}"
+    )
+    return failures, warnings
 
 _AIRLINE_MUTATING_TOOLS = (
     "book_reservation",
@@ -217,6 +394,9 @@ def audit_airline(tasks: List[Dict[str, Any]], holdout_path: str | Path) -> Tupl
         for key, min_cnt in required_slices:
             if syn_s[key] < min_cnt:
                 failures.append(f"Airline slice `{key}` has only {syn_s[key]} synthetic tasks (minimum required: {min_cnt})!")
+        rec_fail, rec_warn = audit_airline_synthetic_records(synth, all_res, all_users)
+        failures.extend(rec_fail)
+        warnings.extend(rec_warn)
     else:
         warnings.append("No synthetic Airline tasks present (official-only dataset).")
     return failures, warnings

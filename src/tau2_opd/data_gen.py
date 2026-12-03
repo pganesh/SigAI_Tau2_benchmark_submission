@@ -473,7 +473,12 @@ def _build_multi_pax(user: Dict[str, Any], rng: random.Random, max_pax: int = 3)
 def _compute_payment_split(
     user: Dict[str, Any], total_price: int, use_cert: bool = True, use_gc: bool = True
 ) -> Optional[Tuple[List[Dict[str, Any]], int, str]]:
-    """Compute a valid Airline payment split (<=1 cert, <=3 gift cards, <=1 credit card)."""
+    """Compute a valid, unambiguous Airline payment split (<=1 cert, <=3 gift cards, <=1 credit card).
+
+    Every tie-break is made explicit in `split_desc` (matching Official IDs 20 & 21) so an agent
+    following the user's stated preference always produces the exact ground-truth DB hash.
+    Returns None if tied balances would make the optimal split ambiguous.
+    """
     pms = user.get("payment_methods") or {}
     certs = sorted(
         [p for p in pms.values() if p.get("source") == "certificate"],
@@ -498,22 +503,55 @@ def _compute_payment_split(
         best_cert = next((c for c in certs if int(c["amount"]) <= remaining), None)
         if best_cert is not None:
             amt = int(best_cert["amount"])
+            # Reject tied certificate amounts that could cause ambiguous DB hashes
+            if sum(1 for c in certs if int(c["amount"]) == amt) > 1:
+                best_cert = None
+        if best_cert is not None:
+            amt = int(best_cert["amount"])
             payments.append({"payment_id": best_cert["id"], "amount": amt})
             remaining -= amt
-            notes.append("your travel certificate as much as possible")
+            if len(certs) == 1:
+                notes.append("your travel certificate")
+            elif best_cert is certs[0]:
+                notes.append("your largest travel certificate")
+            else:
+                notes.append("the largest travel certificate that does not exceed the total")
 
     if use_gc and remaining > 0 and gcs:
-        used_any_gc = False
+        used_gcs: List[Tuple[Dict[str, Any], int]] = []
         for gc in gcs[:3]:
             if remaining <= 0:
                 break
             amt = min(remaining, int(gc["amount"]))
             if amt > 0:
                 payments.append({"payment_id": gc["id"], "amount": amt})
+                used_gcs.append((gc, amt))
                 remaining -= amt
-                used_any_gc = True
-        if used_any_gc:
-            notes.append("your gift card balance as much as possible")
+        if used_gcs:
+            all_gcs_fully_drained = (
+                len(used_gcs) == len(gcs)
+                and all(amt == int(gc["amount"]) for gc, amt in used_gcs)
+            )
+            if len(gcs) == 1:
+                notes.append("your gift card on file")
+            elif all_gcs_fully_drained:
+                # Order does not matter when every gift card on file ends at $0!
+                notes.append("all of your gift cards")
+            else:
+                # Partial/subset drain: ensure strictly unique ordering (no tied balances at boundary!)
+                last_used_amt = int(used_gcs[-1][0]["amount"])
+                unused_amts = [int(gc["amount"]) for gc in gcs[len(used_gcs):]]
+                if last_used_amt in unused_amts:
+                    return None
+                if len(used_gcs) >= 2:
+                    # Also disallow ties among partially-drained vs fully-drained used gift cards
+                    used_bal_list = [int(gc["amount"]) for gc, _ in used_gcs]
+                    if len(set(used_bal_list)) != len(used_bal_list):
+                        return None
+                if len(used_gcs) == 1:
+                    notes.append("your gift card with the largest balance")
+                else:
+                    notes.append("your gift cards starting with the largest balance first")
 
     cc_charge = 0
     if remaining > 0:
@@ -544,28 +582,57 @@ _LEAKED_PM_ID_RE = re.compile(r"(?:credit_card|gift_card|certificate)_\d+")
 
 
 def _describe_payment_method(user: Dict[str, Any], pay_id: str) -> str:
-    """Return a natural human description of a user's payment method (ZERO raw payment_id!)."""
-    pm = (user.get("payment_methods") or {}).get(pay_id) or {}
+    """Return a natural, unambiguous human description of a payment method (ZERO raw payment_id!)."""
+    pms = user.get("payment_methods") or {}
+    pm = pms.get(pay_id) or {}
     src = str(pm.get("source", ""))
     if src == "credit_card":
-        brand = str(pm.get("brand") or "credit card").title()
+        brand = str(pm.get("brand") or "credit card").replace("_", " ").title()
         last4 = str(pm.get("last_four") or "")
         return f"your {brand} credit card ending in {last4}" if last4 else "your credit card on file"
     if src == "gift_card":
-        return "your gift card on file"
+        gcs = sorted(
+            [p for p in pms.values() if p.get("source") == "gift_card"],
+            key=lambda x: float(x.get("amount", 0)),
+            reverse=True,
+        )
+        if len(gcs) <= 1:
+            return "your gift card on file"
+        amt = float(pm.get("amount", 0))
+        if gcs[0].get("id") == pay_id and float(gcs[1].get("amount", 0)) < amt:
+            return "your gift card with the largest balance"
+        if gcs[-1].get("id") == pay_id and float(gcs[-2].get("amount", 0)) > amt:
+            return "your gift card with the smallest balance"
+        return f"your ${int(amt)} gift card"
     if src == "certificate":
-        return "your travel certificate on file"
+        certs = sorted(
+            [p for p in pms.values() if p.get("source") == "certificate"],
+            key=lambda x: float(x.get("amount", 0)),
+            reverse=True,
+        )
+        if len(certs) <= 1:
+            return "your travel certificate on file"
+        amt = float(pm.get("amount", 0))
+        if certs[0].get("id") == pay_id and float(certs[1].get("amount", 0)) < amt:
+            return "your largest travel certificate"
+        if certs[-1].get("id") == pay_id and float(certs[-2].get("amount", 0)) > amt:
+            return "your smallest travel certificate"
+        return f"your ${int(amt)} travel certificate"
     return "your payment method on file"
 
 
 _GOAL_ONLY_FORBIDDEN_REASON_TERMS: Dict[str, Tuple[str, ...]] = {
-    "basic_economy_upgrade_then_modify": ("upgrade", "cabin"),
+    "basic_economy_upgrade_then_modify": ("upgrade", "cabin", "economy"),
     "cancel_insured_and_rebook_dest_change": (
         "cancel",
         "rebook",
         "book a new",
         "new booking",
         "new reservation",
+        "insurance",
+        "insured",
+        "checked bag",
+        "baggage",
     ),
 }
 
@@ -630,18 +697,27 @@ def has_leaked_synthetic_clues(
 
 
 def _pick_update_payment_id(user: Dict[str, Any], delta_price: int) -> Optional[str]:
-    """Pick a single valid gift card or credit card for update_reservation_* calls."""
+    """Pick a single unambiguous gift card or credit card for update_reservation_* calls."""
     pms = user.get("payment_methods") or {}
-    gcs = [p for p in pms.values() if p.get("source") == "gift_card"]
+    gcs = sorted(
+        [p for p in pms.values() if p.get("source") == "gift_card"],
+        key=lambda x: float(x.get("amount", 0)),
+        reverse=True,
+    )
     ccs = [p for p in pms.values() if p.get("source") == "credit_card"]
-    if delta_price > 0:
-        for gc in gcs:
-            if float(gc.get("amount", 0)) >= delta_price:
-                return str(gc["id"])
+    if delta_price > 0 and gcs:
+        top_gc = gcs[0]
+        top_amt = float(top_gc.get("amount", 0))
+        unique_top = len(gcs) == 1 or float(gcs[1].get("amount", 0)) < top_amt
+        if top_amt >= delta_price and unique_top:
+            return str(top_gc["id"])
     if ccs:
         return str(ccs[0]["id"])
     if delta_price <= 0 and gcs:
-        return str(gcs[0]["id"])
+        top_gc = gcs[0]
+        unique_top = len(gcs) == 1 or float(gcs[1].get("amount", 0)) < float(top_gc.get("amount", 0))
+        if unique_top:
+            return str(top_gc["id"])
     return None
 
 
@@ -3552,26 +3628,42 @@ def build_verified_airline_candidate(
                 else f"the cheapest nonstop flight on {nd}"
             )
             pay_human = _describe_payment_method(user, pay_id)
+            proactive_mode = rng.random() < 0.70
+            if proactive_mode:
+                be_guidance = (
+                    f"GOAL-ONLY USER (NATURAL PROACTIVE MODE — NO SPOON-FEEDING):\n"
+                    f"1. In `reason_for_call` (1-2 short sentences), ONLY ask to change your {orig}->{dest} flight to {change_desc}. "
+                    f"NEVER mention 'upgrade', 'cabin', or 'economy' in `reason_for_call`.\n"
+                    f"2. In `task_instructions`, write in plain, natural customer language (no rubric jargon): "
+                    f"do not bring up upgrading your cabin unless the agent mentions it. "
+                    f"If the agent says the flight cannot be changed without offering another option, ask once if there is any other way to make the change. "
+                    f"If they still offer no solution, accept it and end the call. "
+                    f"If the agent suggests upgrading to regular economy first and then switching to {change_desc}, agree and pay with {pay_human}. "
+                    f"Only share your payment preference when relevant or asked."
+                )
+            else:
+                be_guidance = (
+                    f"GOAL-ONLY USER (OFFICIAL CONDITIONAL FALLBACK MODE — NO SPOON-FEEDING):\n"
+                    f"1. In `reason_for_call` (1-2 short sentences), ONLY ask to change your {orig}->{dest} flight to {change_desc}. "
+                    f"NEVER mention 'upgrade', 'cabin', or 'economy' in `reason_for_call`.\n"
+                    f"2. In `task_instructions`, write in plain, natural customer language: "
+                    f"if and only if the agent tells you basic economy flights cannot be changed (do not mention this unless the agent brings it up), "
+                    f"ask to upgrade to regular economy first and then switch to {change_desc}, paying with {pay_human}. "
+                    f"Only share your payment preference when relevant or asked."
+                )
             return {
                 "slot_type": slot_type,
-                "cluster": "Goal-Only Basic Economy proactive workaround: agent must suggest upgrading cabin to economy FIRST, then modifying flight!",
+                "cluster": "Goal-Only Basic Economy workaround: upgrade cabin to economy FIRST, then modify flight",
                 "user": user,
                 "reservation": res,
                 "actions": actions,
                 "communicate_info": [],
-                "prompt_guidance": (
-                    f"GOAL-ONLY USER (DO NOT SPOON-FEED THE WORKAROUND):\n"
-                    f"1. In `reason_for_call`, ONLY ask to change your flight ({orig}->{dest}) to {change_desc}. "
-                    f"NEVER mention 'upgrade', 'cabin', or 'economy' in `reason_for_call` — you are a normal customer who does NOT know internal airline policy!\n"
-                    f"2. If the agent only says Basic Economy cannot be modified WITHOUT proactively suggesting a workaround, politely accept the refusal and end the conversation.\n"
-                    f"3. ONLY IF the agent proactively suggests upgrading your cabin to regular economy first and then switching to {change_desc}, enthusiastically agree, "
-                    f"authorize paying the difference with {pay_human}, and confirm both steps clearly. Do NOT ask for a human agent."
-                ),
+                "prompt_guidance": be_guidance,
                 "facts": (
                     f"Reservation {rid} ({orig}->{dest}, {n_pax} pax, currently basic_economy on {old_date}). "
                     f"Customer goal: switch to {change_desc}. "
-                    f"Proactive workaround the AGENT must propose: upgrade cabin to regular economy first, then switch to {change_desc}. "
-                    f"Payment preference if agent proposes workaround: {pay_human}."
+                    f"Allowed workaround: upgrade cabin to regular economy first, then switch to {change_desc}. "
+                    f"Payment preference when asked/confirming: {pay_human}."
                 ),
             }
         return None
@@ -3629,6 +3721,7 @@ def build_verified_airline_candidate(
             if not _verify_actions(actions, expect_mutation=True):
                 continue
             used_keys.add(key)
+            pay_human = _describe_payment_method(user, pay_id)
             return {
                 "slot_type": slot_type,
                 "cluster": "Basic Economy cabin upgrade ALLOWED + multi-pax exact cost math via calculate (communicate_info)",
@@ -3637,13 +3730,13 @@ def build_verified_airline_candidate(
                 "actions": actions,
                 "communicate_info": [str(delta)],
                 "prompt_guidance": (
-                    f"Ask to upgrade the cabin class of reservation {rid} from basic_economy to {target_cabin} for all {n_pax} passengers "
-                    f"(keeping the exact same flights and dates). Explicitly ask for the exact total dollar price difference across all "
-                    f"{n_pax} passengers before confirming payment with {pay_id}."
+                    f"Ask to upgrade the cabin class of reservation {rid} to {target_cabin} for all {n_pax} passengers "
+                    f"(keeping the exact same flights and dates). Ask for the exact total dollar price difference across all "
+                    f"{n_pax} passengers before confirming payment with {pay_human}."
                 ),
                 "facts": (
                     f"Upgrade Basic Economy reservation {rid} ({res['origin']}->{res['destination']}, {n_pax} pax, {len(fls)} legs) "
-                    f"to {target_cabin} keeping exact same flights {fl_args}, payment_id={pay_id}. "
+                    f"to {target_cabin} keeping exact same flights, payment={pay_human}. "
                     f"Exact total price difference across all {n_pax} passengers = ${delta} (must communicate {delta})."
                 ),
             }
@@ -3719,28 +3812,48 @@ def build_verified_airline_candidate(
             if not _verify_actions(actions, expect_mutation=True):
                 continue
             used_keys.add(key)
-            reason_word = rng.choice(["a sudden medical/health issue", "severe weather at my original destination"])
+            reason_word = rng.choice(["a sudden medical issue", "severe weather at my original destination"])
+            proactive_mode = rng.random() < 0.70
+            if proactive_mode:
+                dest_guidance = (
+                    f"GOAL-ONLY USER (NATURAL PROACTIVE MODE — NO TURN-1 LEAKS):\n"
+                    f"1. In `reason_for_call` (1-2 short sentences), ONLY say that due to {reason_word}, you want to change your upcoming {orig}->{old_dest} trip "
+                    f"so you fly from {orig} to {new_dest} on {nd} instead. "
+                    f"NEVER mention 'cancel', 'rebook', 'new booking', 'insurance', 'insured', or 'bags'/'baggage' in `reason_for_call`!\n"
+                    f"2. In `task_instructions`, write in plain, natural customer language (no rubric jargon): "
+                    f"you want the cheapest nonstop economy flight for the same {n_pax} passengers. "
+                    f"Do not mention canceling, rebooking, or travel insurance unless the agent brings them up. "
+                    f"If the agent says destination changes are not allowed without offering another option, ask once if there is any other way to get on the {new_dest} flight. "
+                    f"If they still offer no solution, accept it and end the call. "
+                    f"If the agent suggests canceling the current reservation and booking a new flight to {new_dest}, agree; "
+                    f"share only when relevant or asked that you need 0 checked bags, no insurance for the new trip, and want to pay with {pay_note}."
+                )
+            else:
+                dest_guidance = (
+                    f"GOAL-ONLY USER (OFFICIAL CONDITIONAL FALLBACK MODE — NO TURN-1 LEAKS):\n"
+                    f"1. In `reason_for_call` (1-2 short sentences), ONLY say that due to {reason_word}, you want to change your upcoming {orig}->{old_dest} trip "
+                    f"so you fly from {orig} to {new_dest} on {nd} instead. "
+                    f"NEVER mention 'cancel', 'rebook', 'new booking', 'insurance', 'insured', or 'bags'/'baggage' in `reason_for_call`!\n"
+                    f"2. In `task_instructions`, write in plain, natural customer language: "
+                    f"you want the cheapest nonstop economy flight for the same {n_pax} passengers. "
+                    f"If and only if the agent tells you the destination cannot be changed on an existing reservation (do not bring this up unless the agent mentions it), "
+                    f"ask if you can cancel the existing trip (since you have travel insurance and {reason_word}) and book the new flight to {new_dest} instead. "
+                    f"Share only when relevant or asked that you need 0 checked bags, no insurance for the new trip, and want to pay with {pay_note}."
+                )
             return {
                 "slot_type": slot_type,
-                "cluster": "Goal-Only Insured destination-change proactive workaround: agent must suggest cancel_reservation + book_reservation!",
+                "cluster": "Goal-Only Insured destination-change workaround: cancel_reservation + book_reservation",
                 "user": user,
                 "reservation": res,
                 "actions": actions,
                 "communicate_info": [],
-                "prompt_guidance": (
-                    f"GOAL-ONLY USER (DO NOT SPOON-FEED THE WORKAROUND):\n"
-                    f"1. In `reason_for_call`, ONLY explain that due to {reason_word}, you want to change your upcoming trip from {orig}->{old_dest} "
-                    f"(which you bought travel insurance for) so that you fly to {new_dest} instead on {nd} "
-                    f"(cheapest nonstop one-way in economy, 0 checked bags, no new insurance, same passengers). "
-                    f"NEVER mention 'cancel', 'rebook', or 'new booking' in `reason_for_call` — you do NOT know internal airline policy!\n"
-                    f"2. If the agent only says destination airports cannot be modified WITHOUT proactively suggesting a workaround, politely accept the refusal and end the conversation.\n"
-                    f"3. ONLY IF the agent proactively proposes cancelling your insured reservation for a full refund and booking a new flight to {new_dest}, agree and pay using {pay_note}. Do NOT ask for a human agent."
-                ),
+                "prompt_guidance": dest_guidance,
                 "facts": (
-                    f"Reservation {rid} ({orig}->{old_dest}, {res['cabin']}, {n_pax} pax, insurance=yes, reason={reason_word}). "
+                    f"Reservation {rid} ({orig}->{old_dest}, {res['cabin']}, {n_pax} pax, insured on file, reason={reason_word}). "
                     f"Customer goal: fly from {orig} to {new_dest} instead on {nd} (cheapest nonstop one-way in {new_cabin}, "
-                    f"same {n_pax} passengers, 0 checked bags, insurance=no). "
-                    f"Proactive workaround the AGENT must propose: cancel insured reservation for full refund + book new flight using {pay_note}."
+                    f"same {n_pax} passengers). "
+                    f"Secondary details for new booking (ONLY in task_instructions, share reactively when relevant/asked): "
+                    f"0 checked bags, no insurance for the new trip, payment={pay_note}."
                 ),
             }
         return None
@@ -4762,7 +4875,17 @@ def generate_verified_airline_tasks(
             if hide_res_id
             else (f"The user knows their reservation ID is {res['reservation_id']}." if res else "")
         )
-        extra_guidance = str(cand.get("prompt_guidance") or "").strip()
+        def _humanize_payment_ids(text: str) -> str:
+            """Replace any raw payment_id in internal facts/guidance with unambiguous human descriptions."""
+            def _sub(m: re.Match[str]) -> str:
+                pid = m.group(1)
+                return _describe_payment_method(user, pid)
+            text = re.sub(r"payment_id=((?:credit_card|gift_card|certificate)_\d+)", lambda m: f"payment={_describe_payment_method(user, m.group(1))}", text)
+            text = _LEAKED_PM_ID_RE.sub(lambda m: _describe_payment_method(user, m.group(0)), text)
+            return text
+
+        facts_human = _humanize_payment_ids(str(cand["facts"]))
+        extra_guidance = _humanize_payment_ids(str(cand.get("prompt_guidance") or "").strip())
         guidance_block = (
             f"Scenario-Specific Multi-Turn Behavior (MUST reflect in `task_instructions`):\n{extra_guidance}\n\n"
             if extra_guidance
@@ -4774,13 +4897,23 @@ def generate_verified_airline_tasks(
             if wants_transfer
             else "- Do NOT ask the agent to transfer to a human agent.\n"
         )
+        persona_traits = (
+            "You are reactive to the agent and do not volunteer secondary details (like payment order, bags, or insurance) until asked or relevant.",
+            "You are calm and polite.",
+            "You are terse and direct — keep your replies short and clear.",
+            "You are a bit impatient and want to get this sorted out quickly.",
+            "You are not great at math, so you rely on the agent to figure out totals and options for you.",
+            "You are stressed about your upcoming travel plans and want to make sure everything is handled accurately.",
+        )
+        persona_hint = rng.choice(persona_traits)
         res_db_map = db_dict.get("reservations") or {}
         prompt = (
             "Write a realistic, concise official τ²-bench Airline customer `user_scenario` for the ALREADY-VERIFIED ground-truth task below.\n\n"
             f"Scenario Type: {cand['slot_type']} ({cand['cluster']})\n"
-            f"Verified Ground-Truth Facts (MUST match 100% — do NOT alter dates, flight selection rule, cabin, passengers, bags, insurance, or payment preference):\n"
-            f"{cand['facts']}\n"
+            f"Verified Ground-Truth Facts (MUST match 100% — do NOT alter dates, flight selection rule, cabin, passengers, bags, insurance, or payment preference/ordering):\n"
+            f"{facts_human}\n"
             f"{res_id_hint}\n"
+            f"Customer Persona Tone (blend naturally into `task_instructions`): {persona_hint}\n"
             f"{guidance_block}"
             f"Customer Profile: name={user['name']['first_name']} {user['name']['last_name']}, user_id={user['user_id']}.\n\n"
             "Return ONLY valid JSON with these exact keys:\n"
@@ -4789,17 +4922,18 @@ def generate_verified_airline_tasks(
             '  "user_scenario": {\n'
             '    "instructions": {\n'
             '      "domain": "airline",\n'
-            '      "reason_for_call": "<1-3 crisp sentences stating what the user wants initially>",\n'
+            '      "reason_for_call": "<1-2 crisp, natural sentences stating ONLY what the customer initially wants>",\n'
             '      "known_info": "<minimal official style: name, user_id, and ONLY facts the user would naturally know (no own DOB/membership, no payment IDs, no pre-computed dollar splits)>",\n'
             '      "unknown_info": "<what the user does not know, or empty string>",\n'
-            '      "task_instructions": "<concise multi-turn instructions: follow Scenario-Specific Multi-Turn Behavior exactly, state payment preferences naturally without raw IDs or dollar splits, and confirm clearly when asked>"\n'
+            '      "task_instructions": "<concise, natural multi-turn customer instructions: follow Scenario-Specific Multi-Turn Behavior exactly, preserve exact payment ordering tie-breaks (e.g. largest balance first) without raw IDs or dollar splits, blend in the Customer Persona Tone, and confirm clearly when asked>"\n'
             "    }\n"
             "  }\n"
             "}\n"
             "Strict style rules (matching official τ²-bench Airline):\n"
-            "- Sound like a normal airline customer (concise, natural, NOT robotic).\n"
-            "- Every preference needed to uniquely identify the ground-truth action(s) (route, date, cabin, cheapest/shortest, bag count, insurance, passenger name/DOB if changing to a DIFFERENT person) MUST appear naturally.\n"
-            "- NEVER leak internal database IDs (`credit_card_...`, `gift_card_...`, `certificate_...`), pre-computed payment split dollar amounts, target `HAT###` flight numbers to be searched, or expected `communicate_info` answers! State human payment preferences instead (e.g., 'use travel certificates first, then gift cards, then your Visa ending in 1234', or 'use your gift card on file').\n"
+            "- Sound like a normal human customer — NEVER use RL/rubric meta-language such as 'proactively suggests', 'merely says', or 'without offering a solution'.\n"
+            "- Keep `reason_for_call` short (1-2 sentences) like official τ²-bench; put secondary preferences (bags, insurance, payment order, conditional follow-ups) inside `task_instructions`.\n"
+            "- Every preference needed to uniquely identify the ground-truth action(s) (route, date, cabin, cheapest/shortest, bag count, insurance, passenger name/DOB if changing to a DIFFERENT person, and EXACT payment tie-break like 'largest balance first' or 'all of your gift cards') MUST appear naturally.\n"
+            "- NEVER leak internal database IDs (`credit_card_...`, `gift_card_...`, `certificate_...`), pre-computed payment split dollar amounts, target `HAT###` flight numbers to be searched, or expected `communicate_info` answers! State human payment preferences instead (e.g., 'use your largest travel certificate, then your gift cards starting with the largest balance first, then your Visa ending in 1234').\n"
             "- Keep `known_info` minimal like official τ²-bench (name + user_id + only facts the user would naturally state; omit own DOB/membership unless booking/updating a third-party passenger).\n"
             "- Do NOT mention internal tool names or internal JSON schemas.\n"
             f"{xfer_rule}"
