@@ -1,16 +1,20 @@
-# Step 1: Cold-Start Verified SFT on 542 execution-verified pure-synthetic Neon trajectories
-# Trains Rank-64 LoRA on Qwen/Qwen3.5-9B, saves compact adapter to Drive, and merges into
-# local SSD (/content/sft_merged_qwen35_9b) so Step 2 GRPO anchors kl_ref to the post-SFT policy.
+# Stage 1A (v10): On-Policy Self-SFT on Qwen/Qwen3.5-9B's OWN verified native-<think> wins!
+# Zero foreign teacher tokens (fixes v6 Neon SFT regression). Strictly filtered for:
+#   - reward == 1.0 (exact final DB hash + communicate_info)
+#   - healthy native <think> (avg >= 120c, empty_think_rate <= 0.55)
+#   - loop-free trajectories (<= 16 turns) & grounded hint stripping
+# Merges LoRA into /content/sft_merged_qwen35_9b_v10 so Step 1B Dr.GRPO anchors kl_ref to
+# the post-Self-SFT policy (moving kl_ref=0 up from Base 73.75% without Base KL tug-of-war!).
 
-stage_name: stage1_qwen35_9b_sft
+stage_name: stage1_qwen35_9b_onpolicy_sft_v10
 domain: airline
 
 base_model_id: Qwen/Qwen3.5-9B
 dtype: bfloat16
 max_seq_len: 24576
 
-lora_r: 64
-lora_alpha: 128
+lora_r: 32
+lora_alpha: 64
 lora_dropout: 0.05
 lora_target_modules:
   - q_proj
@@ -21,13 +25,14 @@ lora_target_modules:
   - up_proj
   - down_proj
 
-think_token_weight: 0.45
-strip_think_headers: true
+# Reinforce Qwen's OWN native <think> tokens (never strip headers!)
+think_token_weight: 0.70
+strip_think_headers: false
 
 epochs: 2
 grad_accum_steps: 4
-val_size: 24
-lr: 1.5e-5
+val_size: 20
+lr: 1.0e-5
 min_lr_ratio: 0.10
 warmup_ratio: 0.08
 weight_decay: 0.01
@@ -35,7 +40,7 @@ max_grad_norm: 1.0
 chunk_size: 2048
 seed: 42
 
-sft_data_path: /content/drive/MyDrive/tau2_opd/data/airline_sft_trajectories.jsonl
+sft_data_path: /content/drive/MyDrive/tau2_opd/data/airline_v10_onpolicy_sft.jsonl
 holdout_ids_path: /content/drive/MyDrive/tau2_opd/data/holdout_ids.json
-output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_sft
-merged_output_dir: /content/sft_merged_qwen35_9b
+output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_onpolicy_sft_v10
+merged_output_dir: /content/sft_merged_qwen35_9b_v10

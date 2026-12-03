@@ -64,7 +64,8 @@ def compute_shaped_episode_reward(
     penalty_dropped_rt_legs: float = 0.50,
     penalty_spurious_mutation: float = 0.25,
     penalty_missed_mutation: float = 0.25,
-    penalty_premature_transfer: float = 0.40,
+    penalty_premature_transfer: float = 0.25,
+    penalty_max_turns_loop: float = 0.25,
     penalty_runaway_think: float = 0.15,
     penalty_placeholder_args: float = 0.20,
 ) -> Tuple[float, List[str]]:
@@ -156,6 +157,15 @@ def compute_shaped_episode_reward(
         ):
             shaped -= float(penalty_premature_transfer)
             penalties.append("premature_transfer")
+
+    # 3c. Tool-spam / max_turns loop penalty on failed episodes
+    if (
+        penalty_max_turns_loop > 0.0
+        and base_reward <= 0.5
+        and str(getattr(ep, "terminated_reason", "")) == "max_turns"
+    ):
+        shaped -= float(penalty_max_turns_loop)
+        penalties.append("max_turns_loop")
 
     # 4. Malformed unclosed <think> (missing </think>) — ONLY on failed episodes!
     # Never penalize passing rollouts or normal forced_close_think, or RL reward-hacks

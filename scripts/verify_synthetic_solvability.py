@@ -142,7 +142,7 @@ async def run_tier(
         tid = str(task["id"])
         async with sem:
             try:
-                ep = await runner.run_episode(task, policy)
+                ep = await asyncio.wait_for(runner.run_episode(task, policy), timeout=180.0)
                 cat = classify_episode_failure(ep)
                 ok = ep.reward > 0.5
                 results[tid] = {

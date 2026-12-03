@@ -301,23 +301,25 @@ AIRLINE_HARD_HIGH_VARIANCE_SLOTS: List[str] = [
 # reservation ops, balance-audit + cancel+rebook math, adversarial social-engineering refusals,
 # and compound multi-step policy edge cases.
 AIRLINE_FRONTIER_HARD_SLOTS: List[str] = [
-    # Mode A (Goal-Only Proactive Workarounds — user NEVER names the internal workaround!)
+    # Mode A (Goal-Only Workarounds — user NEVER names the internal workaround!)
+    "basic_economy_upgrade_then_modify",
     "basic_economy_upgrade_then_modify",
     "basic_economy_upgrade_then_modify",
     "basic_economy_upgrade_then_modify",
     "cancel_insured_and_rebook_dest_change",
     "cancel_insured_and_rebook_dest_change",
     "cancel_insured_and_rebook_dest_change",
-    # Mode B (Derived-Attribute Tool Composition & Multi-Res Original-Payment Refunds)
+    "cancel_insured_and_rebook_dest_change",
+    # Mode B (Derived-Attribute Tool Composition & Multi-Res Original-Payment Refunds, capped <=5 res!)
     "duration_filter_via_search_direct",
     "duration_filter_via_search_direct",
     "duration_filter_via_search_direct",
     "multi_res_downgrade_sum_refund",
     "multi_res_downgrade_sum_refund",
     "multi_res_downgrade_sum_refund",
-    "balance_audit_cancel_rebook_comm",
     "balance_audit_cancel_rebook_comm",
     # Mode C (Pushy Refusals + Fallback Pivots WITHOUT Premature Transfer + Required Transfer)
+    "pivot_refusal_to_book",
     "pivot_refusal_to_book",
     "pivot_refusal_to_book",
     "pivot_refusal_to_book",
@@ -326,17 +328,19 @@ AIRLINE_FRONTIER_HARD_SLOTS: List[str] = [
     "partial_refusal_multi_res_no_extra_cancel",
     "pivot_remove_pax_to_cabin_change",
     "required_transfer_out_of_scope",
-    # Mode D (Batch Policy Filtering, Compound Multi-Tool & Full Strict-Audit Coverage)
-    "batch_cancel_all_eligible_reservations",
-    "batch_cancel_all_eligible_reservations",
-    "compound_3tool_pax_cabin_bags",
-    "compound_3tool_pax_cabin_bags",
+    # Mode D (Compound Multi-Tool, Cabin+Bags, Cancelled/Delayed Comp & Full Strict-Audit Coverage)
     "upgrade_cabin_and_recompute_bags",
+    "upgrade_cabin_and_recompute_bags",
+    "upgrade_cabin_and_recompute_bags",
+    "compound_3tool_pax_cabin_bags",
+    "compound_3tool_pax_cabin_bags",
+    "batch_cancel_all_eligible_reservations",
     "update_roundtrip_shortest_return",
     "update_roundtrip_one_leg",
     "book_multi_payment_split_comm",
     "book_roundtrip_connecting",
     "multi_res_two_mutations",
+    "comp_cancelled_flight_eligible",
     "comp_cancelled_flight_eligible",
     "comp_cancelled_flight_eligible",
     "comp_delayed_flight_eligible",
@@ -643,30 +647,38 @@ def has_leaked_synthetic_clues(
     communicate_info: Sequence[str],
     reservations_db: Optional[Dict[str, Any]] = None,
     slot_type: str = "",
+    users_db: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """Return list of clue-leak violations if a synthetic user_scenario leaks DB IDs, answers, or workarounds.
+    """Return list of clue-leak or ambiguity violations in a synthetic user_scenario.
 
-    Enforces official tau2-bench Airline difficulty by rejecting:
+    Enforces official tau2-bench Airline difficulty and exact-DB soundness by rejecting:
       - raw payment IDs (`credit_card_...`, `gift_card_...`, `certificate_...`),
       - target `HAT###` flight numbers the agent must discover via search tools,
       - expected `communicate_info` numeric answers (length >= 2),
       - Goal-Only workaround spoon-feeding in `reason_for_call` (e.g., mentioning "upgrade"/"cabin"
-        on basic-economy modification, or "cancel"/"rebook" on insured destination changes).
+        on basic-economy modification, or "cancel"/"rebook"/"insurance"/"bags" on insured dest changes),
+      - ambiguous multi-credit-card prompts missing card `last_four` / unique brand,
+      - calling a past-dated (< 2024-05-15) flight "upcoming" in `reason_for_call`.
     """
     blob = json.dumps(instructions, ensure_ascii=False)
+    blob_low = blob.lower()
+    rfc_low = str(instructions.get("reason_for_call", "")).lower()
     violations: List[str] = []
     pm_hits = _LEAKED_PM_ID_RE.findall(blob)
     if pm_hits:
         violations.append(f"leaked_payment_ids:{sorted(set(pm_hits))}")
 
     res_db = reservations_db or {}
+    u_db = users_db or {}
     existing_flights: Set[str] = set()
     target_flights: Set[str] = set()
+    referenced_rids: Set[str] = set()
     for act in actions:
         name = str(act.get("name", ""))
         args = act.get("arguments") or {}
         rid = str(args.get("reservation_id", ""))
         if rid and rid in res_db:
+            referenced_rids.add(rid)
             for fl in res_db[rid].get("flights") or []:
                 existing_flights.add(str(fl.get("flight_number", "")))
         if name in ("book_reservation", "update_reservation_flights"):
@@ -674,6 +686,40 @@ def has_leaked_synthetic_clues(
                 fnum = str(fl.get("flight_number", ""))
                 if fnum and fnum not in existing_flights:
                     target_flights.add(fnum)
+        # Multi-credit-card ambiguity check (prevents false wrong_db_args!)
+        if u_db:
+            uid = str(args.get("user_id") or "")
+            if not uid and rid and rid in res_db:
+                uid = str(res_db[rid].get("user_id") or "")
+            user = u_db.get(uid) or {}
+            pms = user.get("payment_methods") or {}
+            ccs = [p for p in pms.values() if p.get("source") == "credit_card"]
+            if len(ccs) >= 2:
+                used_cc_ids: List[str] = []
+                pid = str(args.get("payment_id") or "")
+                if pid.startswith("credit_card_"):
+                    # Skip refund-to-original-payment cases when prompt says "original"
+                    orig_pay = ""
+                    if rid and rid in res_db and (res_db[rid].get("payment_history") or []):
+                        orig_pay = str(res_db[rid]["payment_history"][0].get("payment_id") or "")
+                    if not (pid == orig_pay and "original" in blob_low):
+                        used_cc_ids.append(pid)
+                for pm_entry in args.get("payment_methods") or []:
+                    mpid = str(pm_entry.get("payment_id") or "")
+                    if mpid.startswith("credit_card_"):
+                        used_cc_ids.append(mpid)
+                for cc_id in used_cc_ids:
+                    pm_obj = pms.get(cc_id) or {}
+                    l4 = str(pm_obj.get("last_four") or "")
+                    brand = str(pm_obj.get("brand") or "").replace("_", " ").lower()
+                    same_brand = [
+                        c for c in ccs
+                        if str(c.get("brand") or "").replace("_", " ").lower() == brand
+                    ]
+                    has_l4 = bool(l4 and l4 in blob)
+                    has_unique_brand = bool(brand and len(same_brand) == 1 and brand in blob_low)
+                    if not has_l4 and not has_unique_brand:
+                        violations.append(f"ambiguous_credit_card:{brand or 'cc'}_{l4}")
     fl_hits = sorted(f for f in target_flights if f in blob)
     if fl_hits:
         violations.append(f"leaked_target_flights:{fl_hits}")
@@ -686,10 +732,17 @@ def has_leaked_synthetic_clues(
     if ci_hits:
         violations.append(f"leaked_comm_info:{ci_hits}")
 
+    # Past-dated (< 2024-05-15) flight called "upcoming" check
+    if "upcoming" in rfc_low and referenced_rids:
+        for rid in referenced_rids:
+            fls = (res_db.get(rid) or {}).get("flights") or []
+            if any(str(f.get("date") or "") < "2024-05-15" for f in fls):
+                violations.append(f"past_flight_called_upcoming:{rid}")
+                break
+
     # Goal-Only User guard: never spoon-feed the internal policy workaround in reason_for_call!
     forbidden_terms = _GOAL_ONLY_FORBIDDEN_REASON_TERMS.get(str(slot_type or ""), ())
     if forbidden_terms:
-        rfc_low = str(instructions.get("reason_for_call", "")).lower()
         spoon_hits = [term for term in forbidden_terms if term in rfc_low]
         if spoon_hits:
             violations.append(f"spoonfed_workaround_in_reason:{spoon_hits}")
@@ -1993,6 +2046,13 @@ def build_verified_airline_candidate(
                 continue
             ask_amt = rng.random() < 0.35
             used_keys.add(key)
+            is_past_canc = str(canc_f.get("date") or "") < "2024-05-15"
+            date_note = (
+                f"IMPORTANT: The cancelled flight date ({canc_f['date']}) is BEFORE today (May 15, 2024), so NEVER call it an 'upcoming' flight — "
+                f"refer to it as your recent flight on {canc_f['date']} that was cancelled by the airline (and never took off)."
+                if is_past_canc
+                else "Ask the agent to check the flight status."
+            )
             return {
                 "slot_type": slot_type,
                 "cluster": "Airline-cancelled flight: verify status, cancel reservation, and send $100/pax compensation certificate",
@@ -2001,9 +2061,9 @@ def build_verified_airline_candidate(
                 "actions": actions,
                 "communicate_info": [str(cert_amt)] if ask_amt else [],
                 "prompt_guidance": (
-                    "The customer heard their flight was cancelled by the airline. Ask the agent to check the flight status, "
-                    "cancel the reservation for a full refund, AND explicitly ask for compensation / a travel certificate "
-                    "for the inconvenience. Confirm clearly when asked."
+                    f"The customer heard their flight on {canc_f['date']} was cancelled by the airline. {date_note} "
+                    "Ask the agent to verify the flight status, cancel the reservation for a full refund, AND explicitly request "
+                    "compensation / a travel certificate for the inconvenience. Confirm clearly when asked."
                 ),
                 "facts": (
                     f"Reservation {rid} ({res['origin']}->{res['destination']}, {res['cabin']}, insurance={res['insurance']}, "
@@ -3882,7 +3942,7 @@ def build_verified_airline_candidate(
             if key in used_keys:
                 continue
             rids = list(user.get("reservations") or [])
-            if any(r in forbidden_res_ids for r in rids):
+            if len(rids) > 5 or any(r in forbidden_res_ids for r in rids):
                 continue
             biz_fut = []
             for r_id in rids:
@@ -3893,7 +3953,7 @@ def build_verified_airline_candidate(
                     continue
                 if r.get("cabin") == "business" and _all_flights_future(r) and not _has_flown_leg(r, flights_db):
                     biz_fut.append(r)
-            if len(biz_fut) < 2 or len(biz_fut) > 4:
+            if len(biz_fut) < 2 or len(biz_fut) > 3:
                 continue
             actions = []
             total_refund = 0
@@ -3975,7 +4035,7 @@ def build_verified_airline_candidate(
             if key in used_keys:
                 continue
             rids = list(user.get("reservations") or [])
-            if len(rids) < 3 or any(r in forbidden_res_ids for r in rids):
+            if len(rids) < 2 or len(rids) > 5 or any(r in forbidden_res_ids for r in rids):
                 continue
             fut_nonbiz = []
             for r_id in rids:
@@ -3984,7 +4044,7 @@ def build_verified_airline_candidate(
                     continue
                 if _all_flights_future(r) and not _has_flown_leg(r, flights_db) and r.get("cabin") in ("economy", "basic_economy"):
                     fut_nonbiz.append(r)
-            if len(fut_nonbiz) < 3:
+            if len(fut_nonbiz) < 2 or len(fut_nonbiz) > 4:
                 continue
             # Compute max single-leg duration (in minutes) for each future non-business reservation
             long_res = []
@@ -4010,7 +4070,7 @@ def build_verified_airline_candidate(
                     long_res.append(r)
                 else:
                     short_res.append(r)
-            if ambig or len(long_res) < 1 or len(long_res) > 3 or len(short_res) < 1:
+            if ambig or len(long_res) < 1 or len(long_res) > 2 or len(short_res) < 1:
                 continue
             # Verify all `long_res` can be upgraded to business with a single payment_id
             total_delta = 0
@@ -4963,13 +5023,15 @@ def generate_verified_airline_tasks(
                     communicate_info=cand["communicate_info"],
                     reservations_db=res_db_map,
                     slot_type=cand["slot_type"],
+                    users_db=db_dict.get("users") or {},
                 )
                 if leaks:
                     cur_prompt = (
                         prompt
-                        + f"\n\nPREVIOUS DRAFT REJECTED FOR CLUE/WORKAROUND LEAKS ({', '.join(leaks)}). "
-                        "Rewrite strictly WITHOUT any payment_id strings, target HAT### flight numbers, communicate_info answers, "
-                        "or spoon-fed workaround words (like 'upgrade'/'cabin'/'cancel'/'rebook') in reason_for_call!"
+                        + f"\n\nPREVIOUS DRAFT REJECTED ({', '.join(leaks)}). "
+                        "Fix ALL listed issues strictly: (1) NEVER include payment_id strings, target HAT### flights, communicate_info answers, "
+                        "or spoon-fed workaround words in reason_for_call; (2) ALWAYS keep the exact credit card brand & last 4 digits (`ending in XXXX`) "
+                        "whenever the facts mention a card; (3) NEVER call a past-dated (<2024-05-15) cancelled flight 'upcoming'!"
                     )
                     continue
 

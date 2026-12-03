@@ -104,17 +104,41 @@ def audit_airline_synthetic_records(
         comm = ec.get("communicate_info") or []
         mut_acts = [a for a in acts if str(a.get("name", "")) in _AIRLINE_MUTATING_TOOLS]
 
-        # 1. Clue + Turn-1 workaround leak guard
+        # 1. Clue, Turn-1 workaround leak, multi-CC ambiguity & past-dated "upcoming" guard
         leaks = has_leaked_synthetic_clues(
             instructions=inst,
             actions=acts,
             communicate_info=comm,
             reservations_db=all_res,
             slot_type=slot_type,
+            users_db=all_users,
         )
         if leaks:
-            stats["clue_or_workaround_leak"] += 1
-            failures.append(f"[{tid} / {slot_type}] clue/workaround leak: {leaks}")
+            for lk in leaks:
+                if lk.startswith("ambiguous_credit_card:"):
+                    stats["ambiguous_cc"] += 1
+                elif lk.startswith("past_flight_called_upcoming:"):
+                    stats["past_upcoming"] += 1
+                else:
+                    stats["clue_or_workaround_leak"] += 1
+            failures.append(f"[{tid} / {slot_type}] compliance violation: {leaks}")
+
+        # 1b. Context-limit bloat guard on multi-search / multi-res tasks (must fit comfortably with full <think>!)
+        if slot_type in ("multi_res_downgrade_sum_refund", "duration_filter_via_search_direct"):
+            task_uids: Set[str] = set()
+            for a in acts:
+                a_args = a.get("arguments") or {}
+                if a_args.get("user_id"):
+                    task_uids.add(str(a_args["user_id"]))
+                rid_a = str(a_args.get("reservation_id") or "")
+                if rid_a in all_res and all_res[rid_a].get("user_id"):
+                    task_uids.add(str(all_res[rid_a]["user_id"]))
+            max_u_res = max([len((all_users.get(u) or {}).get("reservations") or []) for u in task_uids] or [0])
+            if max_u_res > 5 or len(mut_acts) > 3:
+                stats["ctx_bloat"] += 1
+                failures.append(
+                    f"[{tid} / {slot_type}] context-limit risk: user has {max_u_res} reservations / {len(mut_acts)} mutations (max 5 res / 3 muts)"
+                )
 
         # 2. Ambiguous gift-card / certificate payment split or update guard
         for act in acts:
@@ -196,7 +220,9 @@ def audit_airline_synthetic_records(
     print(
         f"\nPer-record synthetic compliance audit ({len(synth_tasks)} records checked): "
         f"leaks={stats['clue_or_workaround_leak']}, "
-        f"ambiguous_pay={stats['ambiguous_gc_split'] + stats['ambiguous_cert_pick'] + stats['ambiguous_gc_update']}, "
+        f"ambiguous_pay={stats['ambiguous_gc_split'] + stats['ambiguous_cert_pick'] + stats['ambiguous_gc_update'] + stats['ambiguous_cc']}, "
+        f"past_upcoming={stats['past_upcoming']}, "
+        f"ctx_bloat={stats['ctx_bloat']}, "
         f"rubric_meta={stats['rubric_meta_language']}, "
         f"brittle_quit={stats['brittle_instant_quit']}, "
         f"verbose_rfc={stats['verbose_reason_for_call']}"

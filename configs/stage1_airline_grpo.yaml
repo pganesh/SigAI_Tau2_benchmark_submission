@@ -1,17 +1,20 @@
-# Stage 1 v9: Goal-Only Proactive Policy Mastery G=8 Dr.GRPO on Base Qwen/Qwen3.5-9B (15 steps)
-# Trains from fresh Base Qwen/Qwen3.5-9B on data/airline_train_hard_v9.json (30 official + 83
-# 100%-Layer-4-verified Goal-Only synthetic tasks across all 4 universal Policy x Interaction Modes):
-#   - Mode A: Goal-Only proactive workarounds (user NEVER mentions 'upgrade'/'cabin'/'cancel'/'rebook')
-#   - Mode B: Derived-attribute read composition (search_direct_flight durations, distinct orig payment refunds)
-#   - Mode C: Pushy refusal + fallback pivot WITHOUT premature transfer (+ penalty_premature_transfer=0.40)
-#   - Mode D: Batch policy filtering & strict full-policy coverage
-# Calibrated to kl_ref ~ 0.004-0.012 across 15 steps so native <think> stays alive!
+# Stage 1B (v10): Merged-Ref Gentle Stabilized G=8 Dr.GRPO on Post-OnPolicy-Self-SFT Qwen/Qwen3.5-9B
+# Fixes ALL 6 root causes found in v9 forensics:
+#   Dataset fixes (v10, 0 per-record violations):
+#     1. Zero multi-credit-card ambiguity (enforces last4 / unique brand on every multi-CC user)
+#     2. Zero past-dated cancelled flights called 'upcoming' (explicit recent-date phrasing)
+#     3. Zero context-limit bloat traps (multi_res & duration_filter capped <=5 user res / <=3 muts)
+#   RL & Harness fixes:
+#     4. 2-cycle ping-pong & duplicate-read loop guard in env_wrapper.py + penalty_max_turns_loop=0.25
+#     5. Fixed skip_all_pass_groups gradient scaling (divides by full batch size, eliminating 6-10x spikes!)
+#     6. Anchors kl_ref via disable_adapter() to /content/sft_merged_qwen35_9b_v10 (kl_target=0.004,
+#        lr=1.2e-5, official_task_ratio=0.50) so native <think> stays 100% intact across 20 steps!
 
-stage_name: stage1_qwen35_9b_grpo_v9
+stage_name: stage1_qwen35_9b_grpo_v10
 domain: airline
 
 model:
-  base_model_id: Qwen/Qwen3.5-9B
+  base_model_id: /content/sft_merged_qwen35_9b_v10
   dtype: bfloat16
   enable_thinking: true
   max_think_tokens_per_turn: 1280
@@ -31,7 +34,7 @@ model:
 critic:
   provider: google-genai
   model: gemini-4-neon
-  fallback_model: gemini-4-hydrogen
+  fallback_model: gemini-3.8-flash
   thinking_level: low
   max_concurrency: 8
   temperature: 0.2
@@ -71,9 +74,9 @@ loss:
   dr_grpo_length_unbiased: true
   clip_low: 0.20
   clip_high: 0.28
-  kl_ref_weight: 0.020
-  kl_target: 0.012
-  kl_min_weight: 0.012
+  kl_ref_weight: 0.030
+  kl_target: 0.004
+  kl_min_weight: 0.020
   kl_max_weight: 0.12
   sft_first_epoch_only: true
   chunk_size: 2048
@@ -82,24 +85,25 @@ loss:
   penalty_dropped_rt_legs: 0.50
   penalty_spurious_mutation: 0.25
   penalty_missed_mutation: 0.25
-  penalty_premature_transfer: 0.40
+  penalty_premature_transfer: 0.25
+  penalty_max_turns_loop: 0.25
   penalty_runaway_think: 0.15
   penalty_placeholder_args: 0.20
 
 optim:
-  lr: 2.0e-5
+  lr: 1.2e-5
   min_lr_ratio: 0.30
   weight_decay: 0.01
   max_grad_norm: 1.0
-  total_steps: 15
+  total_steps: 20
   warmup_steps: 2
   ppo_epochs: 2
   use_8bit_adam: false
 
 data:
-  train_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_train_hard_v9.json
+  train_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_v10_base_validated.json
   holdout_ids_path: /content/drive/MyDrive/tau2_opd/data/holdout_ids.json
-  official_task_ratio: 0.33
+  official_task_ratio: 0.50
   dev_probe_num_tasks: 6
   dev_probe_synth_tasks: 6
   dev_probe_every_steps: 5
@@ -114,7 +118,7 @@ replay:
   enabled: false
 
 checkpoint:
-  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v9
+  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v10
   init_adapter_path: null
   save_every_steps: 5
   export_frozen_name: airline_frozen

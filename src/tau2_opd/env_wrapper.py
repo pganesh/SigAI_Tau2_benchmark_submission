@@ -476,6 +476,9 @@ class Tau2DomainRunner:
         agent_messages.append({"role": "user", "content": opening})
         user_visible_history.append({"role": "user", "content": opening})
 
+        tool_call_counts: Dict[str, int] = {}
+        _read_only_prefixes = ("get_", "search_", "list_", "calculate", "check_")
+
         for _ in range(self.user_sim_cfg.max_turns):
             step_out = await policy_fn(agent_messages)
             if not step_out.text and not step_out.token_ids:
@@ -501,9 +504,16 @@ class Tau2DomainRunner:
             # Case 1: Agent invoked one or more backend domain tools
             if agent_tool_calls:
                 transferred = False
+                hit_repeat_loop = False
                 for call in agent_tool_calls:
                     name = call["name"]
                     args = call.get("arguments", {})
+                    call_sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
+                    tool_call_counts[call_sig] = tool_call_counts.get(call_sig, 0) + 1
+                    repeat_cnt = tool_call_counts[call_sig]
+                    if repeat_cnt >= 4:
+                        hit_repeat_loop = True
+                        break
                     try:
                         tool_res = env.use_tool(name, **args)
                         res_str = (
@@ -516,12 +526,21 @@ class Tau2DomainRunner:
                     executed_actions.append(
                         {"requestor": "assistant", "name": name, "arguments": args}
                     )
+                    if repeat_cnt >= 2 and any(name.startswith(p) for p in _read_only_prefixes):
+                        res_str = (
+                            f"{res_str}\n"
+                            "[Note: You already ran this exact read tool with identical arguments earlier. "
+                            "Do not repeat it; use the results already in context to reply to the user or take the next distinct action.]"
+                        )
                     turns.append(ChatTurn(role="tool", content=res_str))
                     agent_messages.append(
                         {"role": "user", "content": f"<tool_response>\n{res_str}\n</tool_response>"}
                     )
                     if name == "transfer_to_human_agents":
                         transferred = True
+                if hit_repeat_loop:
+                    terminated_reason = "max_turns"
+                    break
                 if transferred:
                     terminated_reason = "agent_transfer"
                     break

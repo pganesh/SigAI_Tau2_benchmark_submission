@@ -566,19 +566,19 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         c1 = load_config(root / "configs" / "stage1_airline_grpo.yaml")
         c2 = load_config(root / "configs" / "stage2_telecom_replay.yaml")
 
-        # Step 1 Cold-Start Verified SFT config
+        # Step 1A On-Policy Self-SFT config (v10: 100% Qwen3.5-9B native <think> wins!)
         self.assertEqual(sft_raw["base_model_id"], "Qwen/Qwen3.5-9B")
-        self.assertEqual(sft_raw["lora_r"], 64)
-        self.assertEqual(sft_raw["lora_alpha"], 128)
-        self.assertAlmostEqual(sft_raw["think_token_weight"], 0.45)
-        self.assertTrue(sft_raw["strip_think_headers"])
+        self.assertEqual(sft_raw["lora_r"], 32)
+        self.assertEqual(sft_raw["lora_alpha"], 64)
+        self.assertAlmostEqual(sft_raw["think_token_weight"], 0.70)
+        self.assertFalse(sft_raw["strip_think_headers"])
         self.assertEqual(sft_raw["epochs"], 2)
         self.assertEqual(sft_raw["chunk_size"], 2048)
-        self.assertIn("airline_sft_trajectories.jsonl", sft_raw["sft_data_path"])
-        self.assertEqual(sft_raw["merged_output_dir"], "/content/sft_merged_qwen35_9b")
+        self.assertIn("airline_v10_onpolicy_sft.jsonl", sft_raw["sft_data_path"])
+        self.assertEqual(sft_raw["merged_output_dir"], "/content/sft_merged_qwen35_9b_v10")
 
-        # Direct Think-Preserving Balanced G=8 Dr.GRPO config (v8, from Base Qwen/Qwen3.5-9B)
-        self.assertEqual(c1.model.base_model_id, "Qwen/Qwen3.5-9B")
+        # Step 1B Merged-Ref Gentle Stabilized G=8 Dr.GRPO config (v10)
+        self.assertEqual(c1.model.base_model_id, "/content/sft_merged_qwen35_9b_v10")
         self.assertIsNone(c1.checkpoint.init_adapter_path)
         self.assertEqual(c1.model.lora_r, 32)
         self.assertEqual(c1.model.lora_alpha, 64)
@@ -598,26 +598,27 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertEqual(c1.loss.hint_rollouts_per_task, 4)
         self.assertAlmostEqual(c1.loss.hint_sft_weight, 0.20)
         self.assertAlmostEqual(c1.loss.hint_max_pass_rate, 0.25)
-        self.assertAlmostEqual(c1.loss.kl_ref_weight, 0.020)
-        self.assertAlmostEqual(c1.loss.kl_target, 0.012)
+        self.assertAlmostEqual(c1.loss.kl_ref_weight, 0.030)
+        self.assertAlmostEqual(c1.loss.kl_target, 0.004)
         self.assertTrue(c1.loss.sft_first_epoch_only)
         self.assertEqual(c1.loss.chunk_size, 2048)
         self.assertTrue(c1.loss.skip_all_pass_groups)
         self.assertTrue(c1.loss.shaping_enabled)
         self.assertAlmostEqual(c1.loss.penalty_spurious_mutation, 0.25)
         self.assertAlmostEqual(c1.loss.penalty_missed_mutation, 0.25)
-        self.assertAlmostEqual(c1.loss.penalty_premature_transfer, 0.40)
-        self.assertAlmostEqual(c1.optim.lr, 2.0e-5)
+        self.assertAlmostEqual(c1.loss.penalty_premature_transfer, 0.25)
+        self.assertAlmostEqual(c1.loss.penalty_max_turns_loop, 0.25)
+        self.assertAlmostEqual(c1.optim.lr, 1.2e-5)
         self.assertAlmostEqual(c1.optim.min_lr_ratio, 0.30)
         self.assertFalse(c1.optim.use_8bit_adam)
-        self.assertEqual(c1.optim.total_steps, 15)
+        self.assertEqual(c1.optim.total_steps, 20)
         self.assertEqual(c1.optim.ppo_epochs, 2)
-        self.assertAlmostEqual(c1.data.official_task_ratio, 0.33)
+        self.assertAlmostEqual(c1.data.official_task_ratio, 0.50)
         self.assertEqual(c1.data.dev_probe_num_tasks, 6)
         self.assertEqual(c1.data.dev_probe_synth_tasks, 6)
         self.assertEqual(c1.data.dev_probe_trials, 4)
         self.assertEqual(c1.data.min_nonmut_per_batch, 1)
-        self.assertIn("airline_train_hard_v9.json", c1.data.train_tasks_path)
+        self.assertIn("airline_v10_base_validated.json", c1.data.train_tasks_path)
 
         # Stage 2 Telecom continual replay config
         self.assertEqual(c2.model.base_model_id, "Qwen/Qwen3.5-9B")
@@ -787,7 +788,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertAlmostEqual(rew_miss, -0.25, places=5)
         self.assertEqual(pens_miss, ["missed_mutation"])
 
-        # 4b. Premature transfer_to_human_agents on failed episode (-0.40) + missed_mutation (-0.25) = -0.65
+        # 4b. Premature transfer_to_human_agents on failed episode (-0.25) + missed_mutation (-0.25) = -0.50
         ep_xfer = EpisodeResult(
             task_id="t3c", domain="airline", reward=0.0, policy_text="",
             expected_actions=[{"name": "book_reservation", "arguments": {"user_id": "u1"}}],
@@ -795,7 +796,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
             turns=[ChatTurn(role="assistant", content="<think>transfer</think>\nTransferring.")],
         )
         rew_xf, pens_xf = compute_shaped_episode_reward(ep_xfer)
-        self.assertAlmostEqual(rew_xf, -0.65, places=5)
+        self.assertAlmostEqual(rew_xf, -0.50, places=5)
         self.assertEqual(pens_xf, ["missed_mutation", "premature_transfer"])
 
         # 4c. Goal-Only User guard rejects workaround spoon-feeding in reason_for_call
@@ -1174,7 +1175,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         from tau2_opd.trainer import SingleGPUContinualTrainer, task_has_mutating_action
 
         cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "stage1_airline_grpo.yaml")
-        self.assertAlmostEqual(cfg.data.official_task_ratio, 0.33)
+        self.assertAlmostEqual(cfg.data.official_task_ratio, 0.50)
         self.assertTrue(cfg.loss.hint_distill_enabled)
         self.assertEqual(cfg.data.dev_probe_num_tasks, 6)
         self.assertEqual(cfg.data.dev_probe_synth_tasks, 6)
@@ -1857,6 +1858,151 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
             slot_type="basic_economy_upgrade_then_modify",
         )
         self.assertTrue(any("economy" in v for v in leaks_econ))
+
+    def test_v10_multi_cc_past_upcoming_2cycle_loop_guard_and_onpolicy_sft_filter(self) -> None:
+        import asyncio
+        import importlib.util
+        from tau2_opd.config import UserSimConfig
+        from tau2_opd.data_gen import has_leaked_synthetic_clues
+        from tau2_opd.env_wrapper import AgentStepOutput, EpisodeResult, Tau2DomainRunner
+        from tau2_opd.losses import compute_shaped_episode_reward
+        from tau2_opd.masking import ChatTurn
+
+        # 1. Multi-CC ambiguity & past-dated "upcoming" flight guard
+        users_db = {
+            "u1": {
+                "user_id": "u1",
+                "payment_methods": {
+                    "credit_card_1": {"id": "credit_card_1", "source": "credit_card", "brand": "visa", "last_four": "1111"},
+                    "credit_card_2": {"id": "credit_card_2", "source": "credit_card", "brand": "mastercard", "last_four": "5754"},
+                },
+            }
+        }
+        res_db = {
+            "R1": {
+                "reservation_id": "R1",
+                "user_id": "u1",
+                "flights": [{"flight_number": "HAT100", "date": "2024-05-10"}],
+            }
+        }
+        v_cc = has_leaked_synthetic_clues(
+            instructions={"reason_for_call": "Upgrade my flight.", "task_instructions": "Pay with your credit card."},
+            actions=[{"name": "update_reservation_flights", "arguments": {"reservation_id": "R1", "payment_id": "credit_card_2"}}],
+            communicate_info=[],
+            reservations_db=res_db,
+            users_db=users_db,
+        )
+        self.assertTrue(any(x.startswith("ambiguous_credit_card:") for x in v_cc))
+
+        v_cc_ok = has_leaked_synthetic_clues(
+            instructions={"reason_for_call": "Upgrade my flight.", "task_instructions": "Pay with your Mastercard ending in 5754."},
+            actions=[{"name": "update_reservation_flights", "arguments": {"reservation_id": "R1", "payment_id": "credit_card_2"}}],
+            communicate_info=[],
+            reservations_db=res_db,
+            users_db=users_db,
+        )
+        self.assertEqual(v_cc_ok, [])
+
+        v_past = has_leaked_synthetic_clues(
+            instructions={"reason_for_call": "My upcoming flight was cancelled.", "task_instructions": "Cancel it."},
+            actions=[{"name": "cancel_reservation", "arguments": {"reservation_id": "R1"}}],
+            communicate_info=[],
+            reservations_db=res_db,
+            users_db=users_db,
+        )
+        self.assertTrue(any(x.startswith("past_flight_called_upcoming:") for x in v_past))
+
+        # 2. 2-cycle ping-pong (A->B->A->B) loop guard in Tau2DomainRunner
+        runner = Tau2DomainRunner("airline", UserSimConfig(max_turns=24))
+
+        class _FakeEnv:
+            def get_policy(self): return "Airline policy."
+            def get_tools(self): return []
+            def get_user_tools(self): return []
+            user_tools = []
+            def use_tool(self, name, **kwargs): return f"res({name},{kwargs.get('origin')})"
+
+        runner._build_tau2_env = lambda task: _FakeEnv()  # type: ignore[method-assign]
+        runner._evaluate_tau2 = lambda env, t, acts, assistant_visible_replies=None: (0.0, {})  # type: ignore[method-assign]
+
+        async def fake_user(sys_p, hist, user_tools=None):
+            return "Help me change my flight.", []
+
+        runner.user_sim.respond = fake_user  # type: ignore[method-assign]
+
+        turn_i = {"n": 0}
+        seen_tool_notes = []
+
+        async def pingpong_policy(msgs):
+            if msgs and "[Note: You already ran this exact read tool" in str(msgs[-1].get("content", "")):
+                seen_tool_notes.append(True)
+            turn_i["n"] += 1
+            orig = "DTW" if turn_i["n"] % 2 == 1 else "PHX"
+            return AgentStepOutput(
+                text=f'<think>\n\n</think>\n<tool_call>\n{{"name": "search_direct_flight", "arguments": {{"origin": "{orig}"}}}}\n</tool_call>'
+            )
+
+        ep_loop = asyncio.run(runner.run_episode({"id": "t_loop", "user_scenario": {"instructions": "x"}}, pingpong_policy))
+        self.assertEqual(ep_loop.terminated_reason, "max_turns")
+        self.assertLessEqual(ep_loop.num_assistant_turns, 8)  # Cut off early instead of 24!
+        self.assertTrue(seen_tool_notes)
+        shaped, pens = compute_shaped_episode_reward(ep_loop, enabled=True, penalty_max_turns_loop=0.25)
+        self.assertIn("max_turns_loop", pens)
+        self.assertAlmostEqual(shaped, -0.25)
+
+        # 3. On-policy SFT win quality filter (rejects empty <think>, accepts rich <think>)
+        spec = importlib.util.spec_from_file_location(
+            "collect_onpolicy_sft",
+            Path(__file__).resolve().parents[1] / "scripts" / "collect_onpolicy_sft.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ep_empty = EpisodeResult(
+            task_id="t1", domain="airline", reward=1.0,
+            turns=[
+                ChatTurn(role="system", content="sys"),
+                ChatTurn(role="user", content="hi"),
+                ChatTurn(role="assistant", content="<think>\n\n</think>\nDone!"),
+            ],
+            policy_text="p", expected_actions=[], eval_details={},
+            num_assistant_turns=1, terminated_reason="user_stop",
+        )
+        ok_e, reason_e, _, _ = mod.is_clean_onpolicy_sft_win(ep_empty)
+        self.assertFalse(ok_e)
+        self.assertIn("collapsed_think", reason_e)
+
+        ep_rich = EpisodeResult(
+            task_id="t2", domain="airline", reward=1.0,
+            turns=[
+                ChatTurn(role="system", content="sys"),
+                ChatTurn(role="user", content="hi"),
+                ChatTurn(
+                    role="assistant",
+                    content="<think>\nLet me carefully check the airline policy for basic economy cabin upgrades before modifying the flight segment, verify seat availability, and confirm with the customer.\n</think>\nDone!",
+                ),
+            ],
+            policy_text="p", expected_actions=[], eval_details={},
+            num_assistant_turns=1, terminated_reason="user_stop",
+        )
+        ok_r, reason_r, avg_c, emp_r = mod.is_clean_onpolicy_sft_win(ep_rich)
+        self.assertTrue(ok_r, reason_r)
+        self.assertGreater(avg_c, 120.0)
+        self.assertEqual(emp_r, 0.0)
+
+        # 4. Layer-5 Base-Model validator quarantines high-context-limit synthetic tasks, never official
+        ep_ctx = EpisodeResult(
+            task_id="synth_airline_0099", domain="airline", reward=0.0,
+            turns=[ChatTurn(role="assistant", content="<think>x</think>hi")],
+            policy_text="p", expected_actions=[], eval_details={},
+            num_assistant_turns=1, terminated_reason="context_limit",
+        )
+        v_syn = mod.summarize_base_task_validation("synth_airline_0099", [ep_ctx, ep_ctx], hint_clean_wins=0)
+        self.assertTrue(v_syn["quarantined"])
+        self.assertTrue(any("high_context_limit" in r for r in v_syn["quarantine_reasons"]))
+        v_off = mod.summarize_base_task_validation("14", [ep_ctx, ep_ctx], hint_clean_wins=0)
+        self.assertFalse(v_off["quarantined"])
 
 
 if __name__ == "__main__":

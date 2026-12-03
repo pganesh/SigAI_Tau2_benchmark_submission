@@ -863,7 +863,14 @@ class SingleGPUContinualTrainer:
                     n_hint_solved_tasks = len(wins_by_task)
                     cap = max(1, int(self.cfg.loss.max_hint_wins_per_task))
                     for g_idx, w_eps in wins_by_task.items():
-                        w_eps.sort(key=lambda e: (e.num_assistant_turns, len(e.turns)))
+                        def _hint_win_rank(e: EpisodeResult) -> Tuple[int, int, int]:
+                            emp_t, t_chars, tot_t = episode_think_stats(e)
+                            avg_c = t_chars / max(1, tot_t)
+                            emp_r = emp_t / max(1, tot_t)
+                            # Strongly prefer <think>-intact wins over empty-<think> shortcuts!
+                            poor_think = 1 if (avg_c < 80.0 or emp_r > 0.60) else 0
+                            return (poor_think, e.num_assistant_turns, len(e.turns))
+                        w_eps.sort(key=_hint_win_rank)
                         hint_wins.extend(w_eps[:cap])
 
         # Hand VRAM back to PyTorch
@@ -1180,6 +1187,7 @@ class SingleGPUContinualTrainer:
                     penalty_spurious_mutation=self.cfg.loss.penalty_spurious_mutation,
                     penalty_missed_mutation=self.cfg.loss.penalty_missed_mutation,
                     penalty_premature_transfer=self.cfg.loss.penalty_premature_transfer,
+                    penalty_max_turns_loop=self.cfg.loss.penalty_max_turns_loop,
                     penalty_runaway_think=self.cfg.loss.penalty_runaway_think,
                     penalty_placeholder_args=self.cfg.loss.penalty_placeholder_args,
                 )
@@ -1350,6 +1358,9 @@ class SingleGPUContinualTrainer:
                 if it["is_pass"] or any(abs(a) > 1e-8 for a in it["advantages"])
             ),
         )
+        # Prevent single-task gradient spikes when skip_all_pass_groups drops 4-5 of 6 groups!
+        total_batch_rollouts = sum(len(g) for g in domain_groups)
+        n_domain_denom = max(n_domain_active, total_batch_rollouts)
         n_domain_updates = max(1, len(scored_domain))
         n_hint_updates = max(1, len(scored_hint_wins))
         n_replay_updates = max(1, len(scored_replay))
@@ -1417,7 +1428,7 @@ class SingleGPUContinualTrainer:
                     normalize_by_active_tokens=self.cfg.loss.normalize_by_active_tokens,
                     token_norm_scale=token_norm_scale,
                 )
-                (loss / n_domain_active).backward()
+                (loss / n_domain_denom).backward()
                 epoch_had_grad = True
                 epoch_domain_loss += breakdown.total_loss
                 epoch_kl_ref += breakdown.kl_ref_loss
