@@ -1179,6 +1179,7 @@ class SingleGPUContinualTrainer:
                     penalty_dropped_rt_legs=self.cfg.loss.penalty_dropped_rt_legs,
                     penalty_spurious_mutation=self.cfg.loss.penalty_spurious_mutation,
                     penalty_missed_mutation=self.cfg.loss.penalty_missed_mutation,
+                    penalty_premature_transfer=self.cfg.loss.penalty_premature_transfer,
                     penalty_runaway_think=self.cfg.loss.penalty_runaway_think,
                     penalty_placeholder_args=self.cfg.loss.penalty_placeholder_args,
                 )

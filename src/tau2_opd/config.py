@@ -91,6 +91,7 @@ class LossConfig:
     penalty_dropped_rt_legs: float = 0.50
     penalty_spurious_mutation: float = 0.25
     penalty_missed_mutation: float = 0.25
+    penalty_premature_transfer: float = 0.40
     penalty_runaway_think: float = 0.15
     penalty_placeholder_args: float = 0.20
 

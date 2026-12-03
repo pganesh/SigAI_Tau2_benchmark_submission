@@ -64,6 +64,7 @@ def compute_shaped_episode_reward(
     penalty_dropped_rt_legs: float = 0.50,
     penalty_spurious_mutation: float = 0.25,
     penalty_missed_mutation: float = 0.25,
+    penalty_premature_transfer: float = 0.40,
     penalty_runaway_think: float = 0.15,
     penalty_placeholder_args: float = 0.20,
 ) -> Tuple[float, List[str]]:
@@ -144,6 +145,17 @@ def compute_shaped_episode_reward(
         elif penalty_missed_mutation > 0.0 and exp_has_mut and (not exec_has_mut):
             shaped -= float(penalty_missed_mutation)
             penalties.append("missed_mutation")
+
+    # 3b. Premature transfer_to_human_agents on failed episode when transfer was NOT expected
+    if penalty_premature_transfer > 0.0 and base_reward <= 0.5:
+        exp_names_tr = {str(a.get("name", "")) for a in expected_actions}
+        exec_names_tr = {str(a.get("name", "")) for a in executed_actions}
+        if (
+            "transfer_to_human_agents" in exec_names_tr
+            and "transfer_to_human_agents" not in exp_names_tr
+        ):
+            shaped -= float(penalty_premature_transfer)
+            penalties.append("premature_transfer")
 
     # 4. Malformed unclosed <think> (missing </think>) — ONLY on failed episodes!
     # Never penalize passing rollouts or normal forced_close_think, or RL reward-hacks

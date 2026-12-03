@@ -599,24 +599,25 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertAlmostEqual(c1.loss.hint_sft_weight, 0.20)
         self.assertAlmostEqual(c1.loss.hint_max_pass_rate, 0.25)
         self.assertAlmostEqual(c1.loss.kl_ref_weight, 0.020)
-        self.assertAlmostEqual(c1.loss.kl_target, 0.015)
+        self.assertAlmostEqual(c1.loss.kl_target, 0.012)
         self.assertTrue(c1.loss.sft_first_epoch_only)
         self.assertEqual(c1.loss.chunk_size, 2048)
         self.assertTrue(c1.loss.skip_all_pass_groups)
         self.assertTrue(c1.loss.shaping_enabled)
         self.assertAlmostEqual(c1.loss.penalty_spurious_mutation, 0.25)
         self.assertAlmostEqual(c1.loss.penalty_missed_mutation, 0.25)
-        self.assertAlmostEqual(c1.optim.lr, 3.0e-5)
+        self.assertAlmostEqual(c1.loss.penalty_premature_transfer, 0.40)
+        self.assertAlmostEqual(c1.optim.lr, 2.0e-5)
         self.assertAlmostEqual(c1.optim.min_lr_ratio, 0.30)
         self.assertFalse(c1.optim.use_8bit_adam)
-        self.assertEqual(c1.optim.total_steps, 30)
+        self.assertEqual(c1.optim.total_steps, 15)
         self.assertEqual(c1.optim.ppo_epochs, 2)
-        self.assertAlmostEqual(c1.data.official_task_ratio, 0.50)
+        self.assertAlmostEqual(c1.data.official_task_ratio, 0.33)
         self.assertEqual(c1.data.dev_probe_num_tasks, 6)
         self.assertEqual(c1.data.dev_probe_synth_tasks, 6)
         self.assertEqual(c1.data.dev_probe_trials, 4)
         self.assertEqual(c1.data.min_nonmut_per_batch, 1)
-        self.assertIn("airline_train_hard_v7.json", c1.data.train_tasks_path)
+        self.assertIn("airline_train_hard_v9.json", c1.data.train_tasks_path)
 
         # Stage 2 Telecom continual replay config
         self.assertEqual(c2.model.base_model_id, "Qwen/Qwen3.5-9B")
@@ -785,6 +786,35 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         rew_miss, pens_miss = compute_shaped_episode_reward(ep_miss)
         self.assertAlmostEqual(rew_miss, -0.25, places=5)
         self.assertEqual(pens_miss, ["missed_mutation"])
+
+        # 4b. Premature transfer_to_human_agents on failed episode (-0.40) + missed_mutation (-0.25) = -0.65
+        ep_xfer = EpisodeResult(
+            task_id="t3c", domain="airline", reward=0.0, policy_text="",
+            expected_actions=[{"name": "book_reservation", "arguments": {"user_id": "u1"}}],
+            eval_details={"executed_actions": [{"name": "transfer_to_human_agents", "arguments": {"summary": "escalate"}}]},
+            turns=[ChatTurn(role="assistant", content="<think>transfer</think>\nTransferring.")],
+        )
+        rew_xf, pens_xf = compute_shaped_episode_reward(ep_xfer)
+        self.assertAlmostEqual(rew_xf, -0.65, places=5)
+        self.assertEqual(pens_xf, ["missed_mutation", "premature_transfer"])
+
+        # 4c. Goal-Only User guard rejects workaround spoon-feeding in reason_for_call
+        from tau2_opd.data_gen import has_leaked_synthetic_clues
+        leaks_be = has_leaked_synthetic_clues(
+            {"reason_for_call": "Please upgrade my cabin to economy and change my flight."},
+            actions=[], communicate_info=[], slot_type="basic_economy_upgrade_then_modify",
+        )
+        self.assertTrue(any("spoonfed_workaround" in v for v in leaks_be))
+        clean_be = has_leaked_synthetic_clues(
+            {"reason_for_call": "I need to change my upcoming flight from EWR to LAX to a nonstop flight."},
+            actions=[], communicate_info=[], slot_type="basic_economy_upgrade_then_modify",
+        )
+        self.assertEqual(clean_be, [])
+        leaks_dc = has_leaked_synthetic_clues(
+            {"reason_for_call": "Please cancel my trip and rebook a new flight to JFK."},
+            actions=[], communicate_info=[], slot_type="cancel_insured_and_rebook_dest_change",
+        )
+        self.assertTrue(any("spoonfed_workaround" in v for v in leaks_dc))
 
         # 5. THINK PRESERVATION: Passing rollout with deep forced_close_think gets untouched 1.0!
         # Must NEVER penalize passing trajectories for thinking (prevents empty-<think> reward hack).
@@ -1144,7 +1174,7 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         from tau2_opd.trainer import SingleGPUContinualTrainer, task_has_mutating_action
 
         cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "stage1_airline_grpo.yaml")
-        self.assertAlmostEqual(cfg.data.official_task_ratio, 0.50)
+        self.assertAlmostEqual(cfg.data.official_task_ratio, 0.33)
         self.assertTrue(cfg.loss.hint_distill_enabled)
         self.assertEqual(cfg.data.dev_probe_num_tasks, 6)
         self.assertEqual(cfg.data.dev_probe_synth_tasks, 6)

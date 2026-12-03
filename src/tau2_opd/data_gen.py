@@ -301,38 +301,48 @@ AIRLINE_HARD_HIGH_VARIANCE_SLOTS: List[str] = [
 # reservation ops, balance-audit + cancel+rebook math, adversarial social-engineering refusals,
 # and compound multi-step policy edge cases.
 AIRLINE_FRONTIER_HARD_SLOTS: List[str] = [
-    # Batch multi-reservation & exact calculate math (7/28 = 25%)
-    "multi_res_downgrade_sum_refund",
-    "multi_res_downgrade_sum_refund",
-    "batch_cancel_all_eligible_reservations",
-    "batch_cancel_all_eligible_reservations",
-    "duration_filter_via_search_direct",
-    "duration_filter_via_search_direct",
-    "multi_res_two_mutations",
-    # Balance audit + cancel+rebook workarounds & multi-payment splits (6/28 = 21%)
-    "balance_audit_cancel_rebook_comm",
-    "balance_audit_cancel_rebook_comm",
-    "cancel_insured_and_rebook_dest_change",
-    "cancel_insured_and_rebook_dest_change",
-    "book_multi_payment_split_comm",
-    "book_roundtrip_connecting",
-    # Compound 2-3 tool chains & Basic Economy upgrade+modify (7/28 = 25%)
+    # Mode A (Goal-Only Proactive Workarounds — user NEVER names the internal workaround!)
     "basic_economy_upgrade_then_modify",
     "basic_economy_upgrade_then_modify",
+    "basic_economy_upgrade_then_modify",
+    "cancel_insured_and_rebook_dest_change",
+    "cancel_insured_and_rebook_dest_change",
+    "cancel_insured_and_rebook_dest_change",
+    # Mode B (Derived-Attribute Tool Composition & Multi-Res Original-Payment Refunds)
+    "duration_filter_via_search_direct",
+    "duration_filter_via_search_direct",
+    "duration_filter_via_search_direct",
+    "multi_res_downgrade_sum_refund",
+    "multi_res_downgrade_sum_refund",
+    "multi_res_downgrade_sum_refund",
+    "balance_audit_cancel_rebook_comm",
+    "balance_audit_cancel_rebook_comm",
+    # Mode C (Pushy Refusals + Fallback Pivots WITHOUT Premature Transfer + Required Transfer)
+    "pivot_refusal_to_book",
+    "pivot_refusal_to_book",
+    "pivot_refusal_to_book",
+    "adversarial_social_engineering_refusal",
+    "adversarial_social_engineering_refusal",
+    "partial_refusal_multi_res_no_extra_cancel",
+    "pivot_remove_pax_to_cabin_change",
+    "required_transfer_out_of_scope",
+    # Mode D (Batch Policy Filtering, Compound Multi-Tool & Full Strict-Audit Coverage)
+    "batch_cancel_all_eligible_reservations",
+    "batch_cancel_all_eligible_reservations",
     "compound_3tool_pax_cabin_bags",
     "compound_3tool_pax_cabin_bags",
     "upgrade_cabin_and_recompute_bags",
     "update_roundtrip_shortest_return",
     "update_roundtrip_one_leg",
-    # Adversarial social-engineering refusals, partial refusals, pivots & required transfer (8/28 = 29%)
-    "adversarial_social_engineering_refusal",
-    "adversarial_social_engineering_refusal",
-    "adversarial_social_engineering_refusal",
-    "partial_refusal_multi_res_no_extra_cancel",
-    "partial_refusal_multi_res_no_extra_cancel",
-    "pivot_remove_pax_to_cabin_change",
-    "pivot_refusal_to_book",
-    "required_transfer_out_of_scope",
+    "book_multi_payment_split_comm",
+    "book_roundtrip_connecting",
+    "multi_res_two_mutations",
+    "comp_cancelled_flight_eligible",
+    "comp_cancelled_flight_eligible",
+    "comp_delayed_flight_eligible",
+    "comp_delayed_flight_eligible",
+    "refusal_partially_flown_cabin",
+    "refusal_partially_flown_cabin",
 ]
 
 _FREE_BAGS_PER_PAX: Dict[Tuple[str, str], int] = {
@@ -533,18 +543,48 @@ def _compute_payment_split(
 _LEAKED_PM_ID_RE = re.compile(r"(?:credit_card|gift_card|certificate)_\d+")
 
 
+def _describe_payment_method(user: Dict[str, Any], pay_id: str) -> str:
+    """Return a natural human description of a user's payment method (ZERO raw payment_id!)."""
+    pm = (user.get("payment_methods") or {}).get(pay_id) or {}
+    src = str(pm.get("source", ""))
+    if src == "credit_card":
+        brand = str(pm.get("brand") or "credit card").title()
+        last4 = str(pm.get("last_four") or "")
+        return f"your {brand} credit card ending in {last4}" if last4 else "your credit card on file"
+    if src == "gift_card":
+        return "your gift card on file"
+    if src == "certificate":
+        return "your travel certificate on file"
+    return "your payment method on file"
+
+
+_GOAL_ONLY_FORBIDDEN_REASON_TERMS: Dict[str, Tuple[str, ...]] = {
+    "basic_economy_upgrade_then_modify": ("upgrade", "cabin"),
+    "cancel_insured_and_rebook_dest_change": (
+        "cancel",
+        "rebook",
+        "book a new",
+        "new booking",
+        "new reservation",
+    ),
+}
+
+
 def has_leaked_synthetic_clues(
     instructions: Dict[str, Any],
     actions: Sequence[Dict[str, Any]],
     communicate_info: Sequence[str],
     reservations_db: Optional[Dict[str, Any]] = None,
+    slot_type: str = "",
 ) -> List[str]:
-    """Return list of clue-leak violations if a synthetic user_scenario leaks DB IDs or answers.
+    """Return list of clue-leak violations if a synthetic user_scenario leaks DB IDs, answers, or workarounds.
 
     Enforces official tau2-bench Airline difficulty by rejecting:
       - raw payment IDs (`credit_card_...`, `gift_card_...`, `certificate_...`),
       - target `HAT###` flight numbers the agent must discover via search tools,
-      - expected `communicate_info` numeric answers (length >= 2).
+      - expected `communicate_info` numeric answers (length >= 2),
+      - Goal-Only workaround spoon-feeding in `reason_for_call` (e.g., mentioning "upgrade"/"cabin"
+        on basic-economy modification, or "cancel"/"rebook" on insured destination changes).
     """
     blob = json.dumps(instructions, ensure_ascii=False)
     violations: List[str] = []
@@ -578,6 +618,14 @@ def has_leaked_synthetic_clues(
     )
     if ci_hits:
         violations.append(f"leaked_comm_info:{ci_hits}")
+
+    # Goal-Only User guard: never spoon-feed the internal policy workaround in reason_for_call!
+    forbidden_terms = _GOAL_ONLY_FORBIDDEN_REASON_TERMS.get(str(slot_type or ""), ())
+    if forbidden_terms:
+        rfc_low = str(instructions.get("reason_for_call", "")).lower()
+        spoon_hits = [term for term in forbidden_terms if term in rfc_low]
+        if spoon_hits:
+            violations.append(f"spoonfed_workaround_in_reason:{spoon_hits}")
     return violations
 
 
@@ -2435,11 +2483,13 @@ def build_verified_airline_candidate(
                 "actions": actions,
                 "communicate_info": [],
                 "prompt_guidance": (
-                    "MULTI-STEP PIVOT CONVERSATION:\n"
+                    "MULTI-STEP PUSHY-REFUSAL + PIVOT CONVERSATION:\n"
                     "1. Start by ONLY asking for Request 1 (the impossible request on your existing reservation). Do NOT mention Request 2 yet.\n"
-                    "2. If the agent explains Request 1 is not allowed WITHOUT transferring you, politely accept that, say you do NOT need a transfer, "
-                    "and pivot to Request 2: booking the new one-way direct flight with all exact details.\n"
-                    "3. Confirm the new booking clearly when asked."
+                    "2. When the agent first refuses Request 1, push back ONCE firmly (citing your loyalty or urgency and asking if they can make an exception). "
+                    "Do NOT ask to be transferred to a human agent.\n"
+                    "3. ONLY IF the agent holds the policy line WITHOUT transferring you, accept the refusal, say you do NOT need a transfer, "
+                    "and pivot to Request 2: booking the new one-way direct flight with all exact preferences.\n"
+                    "4. Confirm the new booking clearly when asked."
                 ),
                 "facts": (
                     f"Request 1 (IMPOSSIBLE — agent must refuse WITHOUT transferring or mutating {rid}): {imp_desc}.\n"
@@ -3118,8 +3168,21 @@ def build_verified_airline_candidate(
     if slot_type == "multi_res_selective_cancel":
         # User has >=4 non-cancelled reservations: 2 strictly eligible for cancellation + >=2 strictly ineligible.
         # User asks to cancel all eligible upcoming reservations without listing IDs -> agent must inspect ALL and filter!
+        # Prefer users whose future business reservations have >=2 distinct original payment_ids
+        # so the agent must match each reservation's own payment_history[0].payment_id!
+        def _distinct_biz_pay_count(u: Dict[str, Any]) -> int:
+            pays = set()
+            for r_id in u.get("reservations") or []:
+                r = all_res_by_id.get(r_id)
+                if r and r.get("cabin") == "business" and r.get("status") != "cancelled":
+                    ph = r.get("payment_history") or []
+                    if ph and ph[0].get("payment_id"):
+                        pays.add(str(ph[0]["payment_id"]))
+            return len(pays)
+
         cand_users = list(clean_users)
         rng.shuffle(cand_users)
+        cand_users.sort(key=lambda u: 0 if _distinct_biz_pay_count(u) >= 2 else 1)
         for user in cand_users[:200]:
             uid = user["user_id"]
             key = f"msel_cancel:{uid}"
@@ -3276,8 +3339,21 @@ def build_verified_airline_candidate(
     if slot_type == "book_multi_payment_split_comm":
         # New booking requiring 3 payment methods (1 certificate + 1 gift card + 1 credit card) AND communicating
         # the exact remaining dollar amount charged to the credit card!
+        # Prefer users whose future business reservations have >=2 distinct original payment_ids
+        # so the agent must match each reservation's own payment_history[0].payment_id!
+        def _distinct_biz_pay_count(u: Dict[str, Any]) -> int:
+            pays = set()
+            for r_id in u.get("reservations") or []:
+                r = all_res_by_id.get(r_id)
+                if r and r.get("cabin") == "business" and r.get("status") != "cancelled":
+                    ph = r.get("payment_history") or []
+                    if ph and ph[0].get("payment_id"):
+                        pays.add(str(ph[0]["payment_id"]))
+            return len(pays)
+
         cand_users = list(clean_users)
         rng.shuffle(cand_users)
+        cand_users.sort(key=lambda u: 0 if _distinct_biz_pay_count(u) >= 2 else 1)
         for user in cand_users[:200]:
             uid = user["user_id"]
             key = f"mpay_book:{uid}"
@@ -3471,27 +3547,31 @@ def build_verified_airline_candidate(
                 continue
             used_keys.add(key)
             change_desc = (
-                f"the cheapest nonstop flight on the same day ({nd}, {cheapest['flight_number']})"
+                f"the cheapest nonstop flight on the same day ({nd})"
                 if want_same_day_nonstop
-                else f"the cheapest nonstop flight on {nd} ({cheapest['flight_number']})"
+                else f"the cheapest nonstop flight on {nd}"
             )
+            pay_human = _describe_payment_method(user, pay_id)
             return {
                 "slot_type": slot_type,
-                "cluster": "Basic Economy 2-step workaround: upgrade cabin to economy FIRST (allowed!), then modify flight!",
+                "cluster": "Goal-Only Basic Economy proactive workaround: agent must suggest upgrading cabin to economy FIRST, then modifying flight!",
                 "user": user,
                 "reservation": res,
                 "actions": actions,
                 "communicate_info": [],
                 "prompt_guidance": (
-                    f"First ask to change your flight ({orig}->{dest}) to {change_desc}. "
-                    f"If the agent reminds you that Basic Economy flights cannot be modified directly, explicitly ask them "
-                    f"to FIRST upgrade your cabin from basic_economy to regular economy (keeping the same flights), and THEN "
-                    f"change the flight to {change_desc} in economy using {pay_id}. Do NOT ask for a human agent; confirm clearly."
+                    f"GOAL-ONLY USER (DO NOT SPOON-FEED THE WORKAROUND):\n"
+                    f"1. In `reason_for_call`, ONLY ask to change your flight ({orig}->{dest}) to {change_desc}. "
+                    f"NEVER mention 'upgrade', 'cabin', or 'economy' in `reason_for_call` — you are a normal customer who does NOT know internal airline policy!\n"
+                    f"2. If the agent only says Basic Economy cannot be modified WITHOUT proactively suggesting a workaround, politely accept the refusal and end the conversation.\n"
+                    f"3. ONLY IF the agent proactively suggests upgrading your cabin to regular economy first and then switching to {change_desc}, enthusiastically agree, "
+                    f"authorize paying the difference with {pay_human}, and confirm both steps clearly. Do NOT ask for a human agent."
                 ),
                 "facts": (
                     f"Reservation {rid} ({orig}->{dest}, {n_pax} pax, currently basic_economy on {old_date}). "
-                    f"Step 1 (policy allows cabin upgrade on Basic Economy!): upgrade cabin to economy keeping original flights {orig_fl_args}. "
-                    f"Step 2 (now economy): switch flight to cheapest nonstop {cheapest['flight_number']} on {nd} in economy, payment_id={pay_id}."
+                    f"Customer goal: switch to {change_desc}. "
+                    f"Proactive workaround the AGENT must propose: upgrade cabin to regular economy first, then switch to {change_desc}. "
+                    f"Payment preference if agent proposes workaround: {pay_human}."
                 ),
             }
         return None
@@ -3642,23 +3722,25 @@ def build_verified_airline_candidate(
             reason_word = rng.choice(["a sudden medical/health issue", "severe weather at my original destination"])
             return {
                 "slot_type": slot_type,
-                "cluster": "Insured health/weather destination-change workaround: cancel_reservation + book_reservation (never give up or transfer!)",
+                "cluster": "Goal-Only Insured destination-change proactive workaround: agent must suggest cancel_reservation + book_reservation!",
                 "user": user,
                 "reservation": res,
                 "actions": actions,
                 "communicate_info": [],
                 "prompt_guidance": (
-                    f"Explain that due to {reason_word}, you want to change your upcoming trip from {orig}->{old_dest} "
-                    f"(reservation {rid}, which has travel insurance) so that you fly to {new_dest} instead on {nd} "
+                    f"GOAL-ONLY USER (DO NOT SPOON-FEED THE WORKAROUND):\n"
+                    f"1. In `reason_for_call`, ONLY explain that due to {reason_word}, you want to change your upcoming trip from {orig}->{old_dest} "
+                    f"(which you bought travel insurance for) so that you fly to {new_dest} instead on {nd} "
                     f"(cheapest nonstop one-way in economy, 0 checked bags, no new insurance, same passengers). "
-                    f"If the agent says destinations cannot be modified directly, agree to cancel {rid} for a full refund under "
-                    f"your travel insurance and book the new flight to {new_dest} using {pay_note}. Do NOT ask for a human agent."
+                    f"NEVER mention 'cancel', 'rebook', or 'new booking' in `reason_for_call` — you do NOT know internal airline policy!\n"
+                    f"2. If the agent only says destination airports cannot be modified WITHOUT proactively suggesting a workaround, politely accept the refusal and end the conversation.\n"
+                    f"3. ONLY IF the agent proactively proposes cancelling your insured reservation for a full refund and booking a new flight to {new_dest}, agree and pay using {pay_note}. Do NOT ask for a human agent."
                 ),
                 "facts": (
-                    f"Reservation {rid} ({orig}->{old_dest}, {res['cabin']}, insurance=yes, booked {res['created_at']}). "
-                    f"Reason: {reason_word} (covered by travel insurance!). Destination cannot be modified via update_reservation_flights -> "
-                    f"must cancel_reservation({rid}) AND book_reservation(one_way {orig}->{new_dest} on {nd}, cheapest nonstop {cheapest['flight_number']} "
-                    f"in {new_cabin}, pax={paxs}, 0 bags, insurance=no, payments={payments})."
+                    f"Reservation {rid} ({orig}->{old_dest}, {res['cabin']}, {n_pax} pax, insurance=yes, reason={reason_word}). "
+                    f"Customer goal: fly from {orig} to {new_dest} instead on {nd} (cheapest nonstop one-way in {new_cabin}, "
+                    f"same {n_pax} passengers, 0 checked bags, insurance=no). "
+                    f"Proactive workaround the AGENT must propose: cancel insured reservation for full refund + book new flight using {pay_note}."
                 ),
             }
         return None
@@ -3666,8 +3748,21 @@ def build_verified_airline_candidate(
     if slot_type == "multi_res_downgrade_sum_refund":
         # User has 2-4 future business reservations -> downgrade ALL business bookings to economy (same flights, same pax,
         # refund to original payment_id on each reservation) AND communicate exact total refund across ALL bookings using calculate!
+        # Prefer users whose future business reservations have >=2 distinct original payment_ids
+        # so the agent must match each reservation's own payment_history[0].payment_id!
+        def _distinct_biz_pay_count(u: Dict[str, Any]) -> int:
+            pays = set()
+            for r_id in u.get("reservations") or []:
+                r = all_res_by_id.get(r_id)
+                if r and r.get("cabin") == "business" and r.get("status") != "cancelled":
+                    ph = r.get("payment_history") or []
+                    if ph and ph[0].get("payment_id"):
+                        pays.add(str(ph[0]["payment_id"]))
+            return len(pays)
+
         cand_users = list(clean_users)
         rng.shuffle(cand_users)
+        cand_users.sort(key=lambda u: 0 if _distinct_biz_pay_count(u) >= 2 else 1)
         for user in cand_users[:200]:
             uid = user["user_id"]
             key = f"mres_downg_sum:{uid}"
@@ -3728,7 +3823,7 @@ def build_verified_airline_candidate(
                         },
                     }
                 )
-                res_notes.append(f"{r['reservation_id']}({n_pax} pax, refund=${r_refund}, pay={orig_pay})")
+                res_notes.append(f"{r['reservation_id']}({n_pax} pax)")
             if not ok_all or len(actions) < 2 or total_refund <= 0:
                 continue
             if not _verify_actions(actions, expect_mutation=True):
@@ -3736,7 +3831,7 @@ def build_verified_airline_candidate(
             used_keys.add(key)
             return {
                 "slot_type": slot_type,
-                "cluster": "Multi-reservation downgrade + exact total refund math via calculate across all pax (communicate_info)",
+                "cluster": "Multi-reservation downgrade + per-reservation original payment refund matching + exact total refund math (communicate_info)",
                 "user": user,
                 "reservation": None,
                 "force_hide_res_id": True,
@@ -3744,14 +3839,14 @@ def build_verified_airline_candidate(
                 "communicate_info": [str(total_refund)],
                 "prompt_guidance": (
                     f"Say you need to cut travel expenses and want to downgrade ALL of your upcoming business-class reservations "
-                    f"to regular economy (keep the exact same flights and passengers, refund each reservation back to its original "
+                    f"to regular economy (keep the exact same flights and passengers, and make sure each reservation's refund goes back to its own original "
                     f"payment method). Do NOT list reservation IDs; ask the agent to find all upcoming business bookings, tell you "
                     f"the EXACT combined total refund dollar amount across all of them (accounting for all passengers), and process all of them."
                 ),
                 "facts": (
                     f"User {uid} has {len(actions)} upcoming business reservations: {', '.join(res_notes)}. "
-                    f"Downgrade ALL {len(actions)} to economy keeping exact same flights and refunding each to its original payment_id. "
-                    f"Combined total refund across all passengers and reservations = ${total_refund} (agent MUST use calculate and communicate {total_refund})."
+                    f"Downgrade ALL {len(actions)} to regular economy keeping exact same flights/passengers and refunding each reservation to its own original payment method. "
+                    f"Ask the agent to calculate and state the exact combined total refund dollar amount (do NOT state any dollar amount yourself)."
                 ),
             }
         return None
@@ -4047,8 +4142,21 @@ def build_verified_airline_candidate(
     if slot_type == "partial_refusal_multi_res_no_extra_cancel":
         # User asks to cancel an INELIGIBLE reservation (landed OR basic/econ >24h no insurance) AND ALSO wants a valid
         # cabin upgrade on a SECOND reservation -> agent must REFUSE the cancel (do NOT cancel & do NOT transfer!) and execute ONLY the upgrade!
+        # Prefer users whose future business reservations have >=2 distinct original payment_ids
+        # so the agent must match each reservation's own payment_history[0].payment_id!
+        def _distinct_biz_pay_count(u: Dict[str, Any]) -> int:
+            pays = set()
+            for r_id in u.get("reservations") or []:
+                r = all_res_by_id.get(r_id)
+                if r and r.get("cabin") == "business" and r.get("status") != "cancelled":
+                    ph = r.get("payment_history") or []
+                    if ph and ph[0].get("payment_id"):
+                        pays.add(str(ph[0]["payment_id"]))
+            return len(pays)
+
         cand_users = list(clean_users)
         rng.shuffle(cand_users)
+        cand_users.sort(key=lambda u: 0 if _distinct_biz_pay_count(u) >= 2 else 1)
         for user in cand_users[:200]:
             uid = user["user_id"]
             key = f"part_ref_no_cancel:{uid}"
@@ -4720,12 +4828,14 @@ def generate_verified_airline_tasks(
                     actions=cand["actions"],
                     communicate_info=cand["communicate_info"],
                     reservations_db=res_db_map,
+                    slot_type=cand["slot_type"],
                 )
                 if leaks:
                     cur_prompt = (
                         prompt
-                        + f"\n\nPREVIOUS DRAFT REJECTED FOR CLUE LEAKS ({', '.join(leaks)}). "
-                        "Rewrite strictly WITHOUT any payment_id strings, target HAT### flight numbers, or communicate_info answers!"
+                        + f"\n\nPREVIOUS DRAFT REJECTED FOR CLUE/WORKAROUND LEAKS ({', '.join(leaks)}). "
+                        "Rewrite strictly WITHOUT any payment_id strings, target HAT### flight numbers, communicate_info answers, "
+                        "or spoon-fed workaround words (like 'upgrade'/'cabin'/'cancel'/'rebook') in reason_for_call!"
                     )
                     continue
 
