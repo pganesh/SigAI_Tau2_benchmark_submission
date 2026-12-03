@@ -2004,6 +2004,60 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         v_off = mod.summarize_base_task_validation("14", [ep_ctx, ep_ctx], hint_clean_wins=0)
         self.assertFalse(v_off["quarantined"])
 
+        # 5. End-to-end dry run of _collect_all config/runner wiring (mocked vLLM/Gemini)
+        import argparse
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            t_file = td_p / "tasks.json"
+            h_file = td_p / "holdout.json"
+            out_j = td_p / "sft.jsonl"
+            val_t = td_p / "validated.json"
+            val_r = td_p / "report.json"
+            t_file.write_text(json.dumps([{"id": "synth_airline_0001", "user_scenario": {"instructions": "x"}, "evaluation_criteria": {"actions": []}}]), encoding="utf-8")
+            h_file.write_text(json.dumps({"airline": {"test_task_ids": ["999"]}}), encoding="utf-8")
+
+            orig_preflight = mod.preflight_gemini_check
+            orig_vllm = mod.VLLMRolloutManager
+            orig_runner = mod.Tau2DomainRunner
+            orig_critic = mod.FrontierCritic
+            try:
+                mod.preflight_gemini_check = lambda models: None
+                class _DummyVLLM:
+                    def __init__(self, model_cfg, rollout_cfg): pass
+                    def start(self): pass
+                    async def generate_turn(self, msgs): raise AssertionError
+                class _DummyRunner:
+                    def __init__(self, domain, user_sim_cfg, eval_mode=False):
+                        assert eval_mode is False
+                    async def run_episode(self, task, policy_fn, extra_system_guidance=None):
+                        return ep_rich
+                class _DummyCritic:
+                    def __init__(self, cfg):
+                        assert cfg.max_concurrency == 12
+                mod.VLLMRolloutManager = _DummyVLLM
+                mod.Tau2DomainRunner = _DummyRunner
+                mod.FrontierCritic = _DummyCritic
+                ns = argparse.Namespace(
+                    domain="airline", base_model="Qwen/Qwen3.5-9B",
+                    train_tasks=str(t_file), holdout_ids=str(h_file), output_jsonl=str(out_j),
+                    validated_tasks_out=str(val_t), validation_report_out=str(val_r),
+                    user_sim_model="gemini-3.8-flash", critic_model="gemini-4-neon",
+                    wave_tasks=4, unguided_trials=2, hint_trials=2,
+                    max_wins_easy=1, max_wins_hard=2, min_avg_think_chars=120.0,
+                    max_empty_think_rate=0.55, max_assistant_turns=16, temperature=0.6,
+                    max_think_tokens=1280, max_new_tokens=2048, max_seq_len=24576,
+                    max_turns=24, vllm_gpu_mem=0.88, overwrite=True,
+                )
+                asyncio.run(mod._collect_all(ns))
+                self.assertTrue(out_j.exists())
+                self.assertTrue(val_t.exists())
+                self.assertTrue(val_r.exists())
+            finally:
+                mod.preflight_gemini_check = orig_preflight
+                mod.VLLMRolloutManager = orig_vllm
+                mod.Tau2DomainRunner = orig_runner
+                mod.FrontierCritic = orig_critic
+
 
 if __name__ == "__main__":
     unittest.main()

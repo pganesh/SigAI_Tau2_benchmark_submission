@@ -269,17 +269,16 @@ async def _collect_all(args: argparse.Namespace) -> None:
         train_model=args.user_sim_model,
         eval_model=args.user_sim_model,
         max_turns=int(args.max_turns),
-        max_concurrent_calls=32,
     )
     critic_cfg = CriticConfig(
         model=args.critic_model,
         fallback_model=args.user_sim_model,
-        max_concurrent_calls=12,
+        max_concurrency=12,
     )
 
     vllm = VLLMRolloutManager(model_cfg=model_cfg, rollout_cfg=rollout_cfg)
     vllm.start()
-    runner = Tau2DomainRunner(domain=args.domain, user_sim_cfg=user_sim_cfg, is_eval=False)
+    runner = Tau2DomainRunner(domain=args.domain, user_sim_cfg=user_sim_cfg, eval_mode=False)
     critic = FrontierCritic(critic_cfg)
 
     t0 = time.time()
