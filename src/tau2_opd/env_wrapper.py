@@ -371,6 +371,44 @@ class Tau2DomainRunner:
                         reward = 0.0
                 details["env_assertions"] = assertion_results
 
+            # 2b. Expected action check (Telecom ACTION+ENV_ASSERTION tasks, e.g. transfer_to_human_agents!)
+            if RewardType.ACTION in reward_basis:
+                from tau2.data_model.message import ToolCall  # type: ignore
+
+                pred_tool_calls = [
+                    ToolCall(
+                        id=f"exec_{idx}",
+                        name=str(act.get("name", "")),
+                        arguments=dict(act.get("arguments") or {}),
+                        requestor=str(act.get("requestor", "assistant")),
+                    )
+                    for idx, act in enumerate(executed_actions)
+                ]
+                action_checks = []
+                all_actions_met = True
+                for gold_action in criteria.actions or []:
+                    matched = any(
+                        gold_action.compare_with_tool_call(tc)
+                        and (
+                            not getattr(gold_action, "requestor", None)
+                            or str(gold_action.requestor) == str(tc.requestor)
+                        )
+                        for tc in pred_tool_calls
+                    )
+                    action_checks.append(
+                        {
+                            "name": gold_action.name,
+                            "requestor": str(getattr(gold_action, "requestor", "assistant")),
+                            "matched": matched,
+                        }
+                    )
+                    if not matched:
+                        all_actions_met = False
+                details["action_checks"] = action_checks
+                details["action_match"] = all_actions_met
+                if not all_actions_met:
+                    reward = 0.0
+
             # 3. Communicate info check (exact substring/number communicated to user)
             if RewardType.COMMUNICATE in reward_basis and criteria.communicate_info:
                 joined_replies = "\n".join(assistant_visible_replies or []).lower()
@@ -446,12 +484,75 @@ class Tau2DomainRunner:
         user_visible_history: List[Dict[str, str]] = []
         executed_actions: List[Dict[str, Any]] = []
 
-        # Kick off with the user's opening message
+        async def _resolve_user_tool_calls(
+            reply_text: str,
+            pending_calls: List[Dict[str, Any]],
+            history_buf: List[Dict[str, str]],
+        ) -> Tuple[str, bool]:
+            """Execute chained Telecom user-side device tool calls (mask=0) and feed outputs back."""
+            ran_any = False
+            for _ in range(5):
+                if not (pending_calls and hasattr(env, "use_user_tool")):
+                    break
+                ran_any = True
+                called_desc = ", ".join(
+                    f"{c['name']}({json.dumps(c.get('arguments', {}), ensure_ascii=False)})"
+                    for c in pending_calls
+                )
+                history_buf.append(
+                    {
+                        "role": "user",
+                        "content": f"{reply_text}\n[Called device tools: {called_desc}]".strip(),
+                    }
+                )
+                tool_feedback_parts: List[str] = []
+                for ucall in pending_calls:
+                    uname = ucall["name"]
+                    uargs = ucall.get("arguments", {})
+                    try:
+                        ures = env.use_user_tool(uname, **uargs)
+                        ures_str = (
+                            ures
+                            if isinstance(ures, str)
+                            else json.dumps(ures, ensure_ascii=False, default=str)
+                        )
+                    except Exception as exc:
+                        ures_str = json.dumps({"error": str(exc)})
+                    executed_actions.append(
+                        {"requestor": "user", "name": uname, "arguments": uargs}
+                    )
+                    turns.append(
+                        ChatTurn(
+                            role="user_tool_result",
+                            content=f"[User ran device tool `{uname}` -> {ures_str}]",
+                        )
+                    )
+                    tool_feedback_parts.append(f"Device tool `{uname}` result: {ures_str}")
+                history_buf.append(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "[SYSTEM DEVICE OUTPUT — report these exact results to the support agent, "
+                            "or call another device tool if needed]\n"
+                            + "\n".join(tool_feedback_parts)
+                        ),
+                    }
+                )
+                reply_text, pending_calls = await self.user_sim.respond(
+                    user_sys_prompt, history_buf, user_tools=user_tool_schemas
+                )
+            return reply_text, ran_any
+
+        # Kick off with the user's opening message (resolve Turn-0 device tools if invoked)
+        opening_history = [{"role": "assistant", "content": "Hi! How can I help you today?"}]
         opening, u_calls = await self.user_sim.respond(
             user_sys_prompt,
-            [{"role": "assistant", "content": "Hi! How can I help you today?"}],
+            opening_history,
             user_tools=user_tool_schemas,
         )
+        if u_calls and hasattr(env, "use_user_tool"):
+            opening, _ = await _resolve_user_tool_calls(opening, u_calls, opening_history)
+            user_visible_history.extend(opening_history[1:])
         assistant_turn_idx = 0
         terminated_reason = "max_turns"
         if "###USER_SIM_API_ERROR###" in opening:
@@ -526,7 +627,12 @@ class Tau2DomainRunner:
                     executed_actions.append(
                         {"requestor": "assistant", "name": name, "arguments": args}
                     )
-                    if repeat_cnt >= 2 and any(name.startswith(p) for p in _read_only_prefixes):
+                    is_read_tool = any(name.startswith(p) for p in _read_only_prefixes)
+                    if not is_read_tool:
+                        # Backend state may have changed (e.g. resume_line/refuel_data):
+                        # allow fresh verification reads without false duplicate warnings.
+                        tool_call_counts.clear()
+                    elif repeat_cnt >= 2:
                         res_str = (
                             f"{res_str}\n"
                             "[Note: You already ran this exact read tool with identical arguments earlier. "
@@ -553,56 +659,13 @@ class Tau2DomainRunner:
             )
 
             # Handle Telecom dual-control user-side device tool calls (mask=0!)
-            # Allow up to 3 chained device tool calls and ALWAYS feed outputs back to user_sim
-            for _ in range(3):
-                if not (user_tool_calls and hasattr(env, "use_user_tool")):
-                    break
-                called_desc = ", ".join(
-                    f"{c['name']}({json.dumps(c.get('arguments', {}), ensure_ascii=False)})"
-                    for c in user_tool_calls
-                )
-                user_visible_history.append(
-                    {
-                        "role": "user",
-                        "content": f"{user_reply}\n[Called device tools: {called_desc}]".strip(),
-                    }
-                )
-                tool_feedback_parts: List[str] = []
-                for ucall in user_tool_calls:
-                    uname = ucall["name"]
-                    uargs = ucall.get("arguments", {})
-                    try:
-                        ures = env.use_user_tool(uname, **uargs)
-                        ures_str = (
-                            ures
-                            if isinstance(ures, str)
-                            else json.dumps(ures, ensure_ascii=False, default=str)
-                        )
-                    except Exception as exc:
-                        ures_str = json.dumps({"error": str(exc)})
-                    executed_actions.append(
-                        {"requestor": "user", "name": uname, "arguments": uargs}
-                    )
-                    turns.append(
-                        ChatTurn(
-                            role="user_tool_result",
-                            content=f"[User ran device tool `{uname}` -> {ures_str}]",
-                        )
-                    )
-                    tool_feedback_parts.append(f"Device tool `{uname}` result: {ures_str}")
-                user_visible_history.append(
-                    {
-                        "role": "assistant",
-                        "content": (
-                            "[SYSTEM DEVICE OUTPUT — report these exact results to the support agent, "
-                            "or call another device tool if needed]\n"
-                            + "\n".join(tool_feedback_parts)
-                        ),
-                    }
-                )
-                user_reply, user_tool_calls = await self.user_sim.respond(
-                    user_sys_prompt, user_visible_history, user_tools=user_tool_schemas
-                )
+            user_reply, ran_user_tools = await _resolve_user_tool_calls(
+                user_reply, user_tool_calls, user_visible_history
+            )
+            if ran_user_tools:
+                # Device state changed: clear agent read-tool repeat counters so
+                # post-fix backend verification checks never trigger false loop warnings.
+                tool_call_counts.clear()
 
             if "###USER_SIM_API_ERROR###" in user_reply:
                 terminated_reason = "user_sim_api_error"

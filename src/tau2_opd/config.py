@@ -95,6 +95,7 @@ class LossConfig:
     penalty_max_turns_loop: float = 0.25
     penalty_runaway_think: float = 0.15
     penalty_placeholder_args: float = 0.20
+    bonus_partial_env_assertions: float = 0.25
 
 
 @dataclass

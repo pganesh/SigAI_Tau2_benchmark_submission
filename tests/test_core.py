@@ -620,14 +620,14 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertEqual(c1.data.min_nonmut_per_batch, 1)
         self.assertIn("airline_v10_base_validated.json", c1.data.train_tasks_path)
 
-        # Stage 2 Telecom continual replay config
-        self.assertEqual(c2.model.base_model_id, "Qwen/Qwen3.5-9B")
+        # Stage 2 Telecom continual replay config (v10: anchored to merged Self-SFT + airline_frozen)
+        self.assertEqual(c2.model.base_model_id, "/content/sft_merged_qwen35_9b_v10")
         self.assertEqual(c2.model.max_think_tokens_per_turn, 1280)
         self.assertEqual(c2.model.max_seq_len, 24576)
         self.assertTrue(c2.replay.enabled)
-        self.assertIn("airline_train_hard_v7.json", str(c2.replay.replay_tasks_path))
+        self.assertIn("airline_v10_base_validated.json", str(c2.replay.replay_tasks_path))
         self.assertEqual(c1.user_sim.max_turns, 24)
-        self.assertEqual(c2.user_sim.max_turns, 16)
+        self.assertEqual(c2.user_sim.max_turns, 32)
 
     def test_sft_trajectory_header_strip_and_token_weighting(self) -> None:
         from tau2_opd.masking import build_sft_trajectory, strip_decorative_think_headers
@@ -2057,6 +2057,162 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
                 mod.VLLMRolloutManager = orig_vllm
                 mod.Tau2DomainRunner = orig_runner
                 mod.FrontierCritic = orig_critic
+
+    def test_stage2_telecom_continual_upgrades(self) -> None:
+        import asyncio
+        from tau2_opd.config import UserSimConfig, load_config
+        from tau2_opd.env_wrapper import AgentStepOutput, EpisodeResult, Tau2DomainRunner
+        from tau2_opd.losses import compute_shaped_episode_reward
+        from tau2_opd.trainer import (
+            _rank_hint_win,
+            classify_episode_failure,
+            is_hint_win_grounded,
+            select_stratified_official_dev,
+        )
+
+        # 1. Stage 2 YAML anchored cleanly to v10 merged Self-SFT + airline_frozen
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "stage2_telecom_replay.yaml")
+        self.assertEqual(cfg.domain, "telecom")
+        self.assertEqual(cfg.model.base_model_id, "/content/sft_merged_qwen35_9b_v10")
+        self.assertTrue(cfg.replay.enabled)
+        self.assertIn("stage1_qwen35_9b_grpo_v10/airline_frozen", str(cfg.checkpoint.init_adapter_path))
+        self.assertIn("stage1_qwen35_9b_grpo_v10/airline_frozen", str(cfg.replay.airline_frozen_adapter_path))
+        self.assertGreaterEqual(cfg.user_sim.max_turns, 32)
+        self.assertEqual(cfg.loss.positive_sft_weight, 0.0)
+        self.assertGreater(cfg.loss.bonus_partial_env_assertions, 0.0)
+
+        # 2. Bounded partial-credit env_assertions shaping on clean Telecom failures
+        ep_partial = EpisodeResult(
+            task_id="[mobile_data_issue]test",
+            domain="telecom",
+            reward=0.0,
+            turns=[ChatTurn(role="assistant", content="<think>ok</think>\nDone.")],
+            policy_text="p",
+            expected_actions=[],
+            eval_details={
+                "env_assertions": [
+                    {"func_name": "assert_mobile_data_status", "met": True},
+                    {"func_name": "assert_internet_speed", "met": False},
+                ]
+            },
+            num_assistant_turns=1,
+            terminated_reason="user_stop",
+        )
+        s_rew, tags = compute_shaped_episode_reward(ep_partial, bonus_partial_env_assertions=0.25)
+        self.assertAlmostEqual(s_rew, 0.125, places=6)
+        self.assertIn("partial_env_assertions_1of2", tags)
+        self.assertEqual(classify_episode_failure(ep_partial), "env_assertion_partial")
+
+        # No partial credit if action_match is False (e.g. missed transfer_to_human_agents)
+        ep_act_fail = EpisodeResult(
+            task_id="[service_issue]lock_sim_card_pin",
+            domain="telecom",
+            reward=0.0,
+            turns=[ChatTurn(role="assistant", content="<think>ok</think>\nBye.")],
+            policy_text="p",
+            expected_actions=[{"requestor": "assistant", "name": "transfer_to_human_agents", "arguments": {}}],
+            eval_details={
+                "action_match": False,
+                "env_assertions": [
+                    {"func_name": "assert_service_status", "met": True},
+                    {"func_name": "assert_other", "met": False},
+                ],
+            },
+            num_assistant_turns=1,
+            terminated_reason="user_stop",
+        )
+        s_rew_af, _ = compute_shaped_episode_reward(ep_act_fail, bonus_partial_env_assertions=0.25)
+        self.assertLessEqual(s_rew_af, 0.0)
+        self.assertEqual(classify_episode_failure(ep_act_fail), "action_mismatch")
+
+        # 3. Telecom ID grounding & <think>-intact hint win ranking
+        ep_ungrounded = EpisodeResult(
+            task_id="t_ungr",
+            domain="telecom",
+            reward=1.0,
+            turns=[
+                ChatTurn(role="user", content="My phone has no data."),
+                ChatTurn(
+                    role="assistant",
+                    content='<think>resume it</think>\n<tool_call>{"name": "resume_line", "arguments": {"customer_id": "C9999", "line_id": "L8888"}}</tool_call>',
+                    tool_calls=[{"name": "resume_line", "arguments": {"customer_id": "C9999", "line_id": "L8888"}}],
+                ),
+            ],
+            policy_text="p",
+            num_assistant_turns=1,
+            terminated_reason="user_stop",
+        )
+        self.assertFalse(is_hint_win_grounded(ep_ungrounded))
+        ep_grounded = EpisodeResult(
+            task_id="t_gr",
+            domain="telecom",
+            reward=1.0,
+            turns=[
+                ChatTurn(role="user", content="My phone has no data."),
+                ChatTurn(role="tool", content='{"customer_id": "C9999", "line_id": "L8888"}'),
+                ChatTurn(
+                    role="assistant",
+                    content="<think>" + ("reasoning " * 20) + "</think>\nDone.",
+                    tool_calls=[{"name": "resume_line", "arguments": {"customer_id": "C9999", "line_id": "L8888"}}],
+                ),
+            ],
+            policy_text="p",
+            num_assistant_turns=2,
+            terminated_reason="user_stop",
+        )
+        self.assertTrue(is_hint_win_grounded(ep_grounded))
+        ep_empty_thk = EpisodeResult(
+            task_id="t_emp",
+            domain="telecom",
+            reward=1.0,
+            turns=[ChatTurn(role="assistant", content="<think>\n\n</think>\nDone.")],
+            policy_text="p",
+            num_assistant_turns=1,
+            terminated_reason="user_stop",
+        )
+        self.assertLess(_rank_hint_win(ep_grounded), _rank_hint_win(ep_empty_thk))
+
+        # 4. Post-mutation read-tool counter reset in env_wrapper (no false duplicate warning)
+        runner = Tau2DomainRunner("telecom", UserSimConfig(max_turns=8))
+
+        class _FakeTelecomEnv:
+            def get_policy(self): return "Telecom policy."
+            def get_tools(self): return []
+            def use_tool(self, name, **kwargs): return f"{name}_ok"
+
+        runner._build_tau2_env = lambda task: _FakeTelecomEnv()  # type: ignore[method-assign]
+        runner._evaluate_tau2 = lambda env, t, acts, assistant_visible_replies=None: (1.0, {})  # type: ignore[method-assign]
+        u_step = {"n": 0}
+        async def _fake_user(sys_p, hist, user_tools=None):
+            u_step["n"] += 1
+            return ("Fix my line.", []) if u_step["n"] == 1 else ("Thanks! ###STOP###", [])
+        runner.user_sim.respond = _fake_user  # type: ignore[method-assign]
+        a_step = {"n": 0}
+        async def _fake_policy(msgs):
+            a_step["n"] += 1
+            if a_step["n"] == 1:
+                return AgentStepOutput(text='<think>check</think>\n<tool_call>{"name": "get_details_by_id", "arguments": {"id": "L1"}}</tool_call>')
+            if a_step["n"] == 2:
+                return AgentStepOutput(text='<think>fix</think>\n<tool_call>{"name": "resume_line", "arguments": {"customer_id": "C1", "line_id": "L1"}}</tool_call>')
+            if a_step["n"] == 3:
+                return AgentStepOutput(text='<think>recheck</think>\n<tool_call>{"name": "get_details_by_id", "arguments": {"id": "L1"}}</tool_call>')
+            return AgentStepOutput(text="<think>done</think>\nYour line is active now!")
+
+        ep_rt = asyncio.run(runner.run_episode({"id": "[service_issue]x", "user_scenario": {"instructions": "x"}}, _fake_policy))
+        self.assertEqual(ep_rt.terminated_reason, "user_stop")
+        tool_turns = [t.content for t in ep_rt.turns if t.role == "tool"]
+        self.assertTrue(all("already ran this exact read tool" not in c for c in tool_turns))
+
+        # 5. Category-stratified Telecom dev split covers all 3 issue categories
+        mock_telecom = []
+        for i in range(60):
+            cat = "service_issue" if i < 8 else ("mobile_data_issue" if i < 30 else "mms_issue")
+            acts = [{"name": "resume_line"}] if i % 2 == 0 else []
+            mock_telecom.append({"id": f"[{cat}]task_{i:03d}", "evaluation_criteria": {"actions": acts}})
+        dev_t, _ = select_stratified_official_dev(mock_telecom, n_dev=12, seed=12345)
+        self.assertEqual(len(dev_t), 12)
+        dev_cats = {str(t["id"]).split("]")[0].lstrip("[") for t in dev_t}
+        self.assertEqual(dev_cats, {"service_issue", "mobile_data_issue", "mms_issue"})
 
 
 if __name__ == "__main__":

@@ -68,6 +68,7 @@ def compute_shaped_episode_reward(
     penalty_max_turns_loop: float = 0.25,
     penalty_runaway_think: float = 0.15,
     penalty_placeholder_args: float = 0.20,
+    bonus_partial_env_assertions: float = 0.25,
 ) -> Tuple[float, List[str]]:
     """Deterministic verifier-shaped reward for Dr.GRPO advantages ONLY.
 
@@ -132,8 +133,16 @@ def compute_shaped_episode_reward(
     if base_reward <= 0.5 and (
         penalty_spurious_mutation > 0.0 or penalty_missed_mutation > 0.0
     ):
-        exp_names = [str(a.get("name", "")) for a in expected_actions]
-        exec_names = [str(a.get("name", "")) for a in executed_actions]
+        exp_names = [
+            str(a.get("name", ""))
+            for a in expected_actions
+            if str(a.get("requestor", "assistant")) != "user"
+        ]
+        exec_names = [
+            str(a.get("name", ""))
+            for a in executed_actions
+            if str(a.get("requestor", "assistant")) != "user"
+        ]
         spurious_cert = "send_certificate" in exec_names and "send_certificate" not in exp_names
         exp_has_mut = any(n in _SHAPING_MUTATING_TOOLS for n in exp_names)
         exec_has_mut = any(n in _SHAPING_MUTATING_TOOLS for n in exec_names)
@@ -192,6 +201,22 @@ def compute_shaped_episode_reward(
         ):
             shaped -= float(penalty_placeholder_args)
             penalties.append("placeholder_args")
+
+    # 5. Bounded partial-credit bonus for multi-assertion Telecom tasks (ONLY on clean
+    #    failed episodes, capped strictly < 0.45 so a failure never outranks a 1.0 pass!)
+    if (
+        bonus_partial_env_assertions > 0.0
+        and base_reward <= 0.5
+        and str(getattr(ep, "terminated_reason", "")) in ("user_stop", "agent_transfer")
+        and details.get("action_match") is not False
+    ):
+        env_asserts = details.get("env_assertions") or []
+        if isinstance(env_asserts, list) and len(env_asserts) >= 2:
+            n_met = sum(1 for a in env_asserts if isinstance(a, dict) and a.get("met"))
+            if 0 < n_met < len(env_asserts):
+                credit = min(0.45, float(bonus_partial_env_assertions) * (n_met / len(env_asserts)))
+                shaped += credit
+                penalties.append(f"partial_env_assertions_{n_met}of{len(env_asserts)}")
 
     return shaped, penalties
 

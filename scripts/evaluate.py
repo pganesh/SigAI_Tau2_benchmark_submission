@@ -72,14 +72,35 @@ async def run_all(args: argparse.Namespace) -> None:
     if transcripts_path is not None and transcripts_path.exists():
         transcripts_path.unlink()
 
+    domain_trials: Dict[str, int] = {}
+    for spec in args.domain_trials or []:
+        if "=" in spec:
+            d, v = spec.split("=", 1)
+            if d.strip() and v.strip():
+                domain_trials[d.strip()] = int(v.strip())
+    domain_max_turns: Dict[str, int] = {}
+    for spec in args.domain_max_turns or []:
+        if "=" in spec:
+            d, v = spec.split("=", 1)
+            if d.strip() and v.strip():
+                domain_max_turns[d.strip()] = int(v.strip())
+
     domains = [d.strip() for d in args.domains if d.strip()]
     split_desc = "ALL official tasks" if args.eval_all_official else "official holdout"
     results: Dict[str, Dict[str, DomainMetrics]] = {}
     for name, adapter_path in checkpoints.items():
         results[name] = {}
         for domain in domains:
+            dom_trials = domain_trials.get(domain, args.trials)
+            dom_turns = domain_max_turns.get(domain, args.max_turns)
+            dom_user_sim_cfg = UserSimConfig(
+                train_model=args.eval_user_sim,
+                eval_model=args.eval_user_sim,
+                max_turns=dom_turns,
+            )
             print(
-                f"Evaluating [{name}] on {domain} {split_desc} (trials={args.trials}, user_sim={args.eval_user_sim})...",
+                f"Evaluating [{name}] on {domain} {split_desc} "
+                f"(trials={dom_trials}, max_turns={dom_turns}, user_sim={args.eval_user_sim})...",
                 flush=True,
             )
             metrics = await evaluate_checkpoint_on_domain(
@@ -87,8 +108,8 @@ async def run_all(args: argparse.Namespace) -> None:
                 adapter_path=adapter_path,
                 domain=domain,
                 holdout_ids_path=args.holdout_ids,
-                user_sim_cfg=user_sim_cfg,
-                trials=args.trials,
+                user_sim_cfg=dom_user_sim_cfg,
+                trials=dom_trials,
                 chunk_tasks=8,
                 eval_mode=False,
                 label=name,
@@ -144,7 +165,19 @@ def main() -> None:
     parser.add_argument("--eval-user-sim", type=str, default="gemini-3.8-flash")
     parser.add_argument("--domains", nargs="+", default=["airline", "telecom"])
     parser.add_argument("--trials", type=int, default=4)
+    parser.add_argument(
+        "--domain-trials",
+        nargs="*",
+        default=[],
+        help="Optional per-domain trial overrides as DOMAIN=N (e.g. airline=8 telecom=4).",
+    )
     parser.add_argument("--max-turns", type=int, default=24)
+    parser.add_argument(
+        "--domain-max-turns",
+        nargs="*",
+        default=[],
+        help="Optional per-domain max_turns overrides as DOMAIN=N (e.g. airline=24 telecom=32).",
+    )
     parser.add_argument("--max-seq-len", type=int, default=24576)
     parser.add_argument("--max-think-tokens", type=int, default=1280)
     parser.add_argument("--output-json", type=str, default=None)

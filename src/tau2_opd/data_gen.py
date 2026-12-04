@@ -5127,13 +5127,16 @@ def generate_verified_airline_tasks(
 
 def generate_telecom_training_tasks(
     output_dir: str | Path,
-    num_extra_generated: int = 300,
+    num_extra_generated: int = 138,
     seed: int = 137,
+    max_extra_actions: int = 8,
 ) -> Path:
-    """Build Telecom training split: 74 official train + stratified extras from `full` split.
+    """Build Telecom training split: 74 official train + category-balanced extras from `full` split.
 
     Strictly excludes ALL 40 official test IDs AND any task whose persona-stripped
-    fault combination matches a test task.
+    fault combination matches a test task. Matches official train category ratios
+    (preventing `service_issue` dilution) and caps extra task action depth at
+    `max_extra_actions` to avoid context-limit bloat on Telecom's 23k-char policy.
     """
     ensure_tau2_data_dir()
     from tau2.registry import registry  # type: ignore
@@ -5168,7 +5171,18 @@ def generate_telecom_training_tasks(
                     continue
                 if _strip_telecom_persona(tid) in forbidden_combos:
                     continue
+                acts = (td.get("evaluation_criteria") or {}).get("actions") or []
+                if max_extra_actions > 0 and len(acts) > max_extra_actions:
+                    continue
                 candidates.append(td)
+
+            # Match official train category proportions (always taking all scarce
+            # `[service_issue]` disjoint extras so service/transfer tasks aren't diluted).
+            off_cat_counts: Dict[str, int] = {}
+            for td in train_tasks:
+                m = re.match(r"^(\[[^\]]+\])", str(td.get("id", "")))
+                k = m.group(1) if m else "other"
+                off_cat_counts[k] = off_cat_counts.get(k, 0) + 1
 
             buckets: Dict[str, List[Dict[str, Any]]] = {}
             for td in candidates:
@@ -5183,16 +5197,38 @@ def generate_telecom_training_tasks(
 
             selected: List[Dict[str, Any]] = []
             bucket_keys = sorted(buckets.keys())
+            total_off = max(1, sum(off_cat_counts.values()))
+            quotas: Dict[str, int] = {}
+            for k in bucket_keys:
+                prop = off_cat_counts.get(k, 1) / total_off
+                quotas[k] = min(len(buckets[k]), round(num_extra_generated * prop))
+            for k in sorted(bucket_keys, key=lambda x: len(buckets[x])):
+                if len(buckets[k]) <= quotas.get(k, 0) + 8:
+                    quotas[k] = min(len(buckets[k]), max(quotas.get(k, 0), len(buckets[k])))
+
+            for k in bucket_keys:
+                take = min(quotas[k], len(buckets[k]), max(0, num_extra_generated - len(selected)))
+                for _ in range(take):
+                    selected.append(buckets[k].pop())
+
             while len(selected) < num_extra_generated and any(buckets.values()):
-                for k in bucket_keys:
+                progressed = False
+                for k in sorted(
+                    bucket_keys,
+                    key=lambda x: off_cat_counts.get(x, 0),
+                    reverse=True,
+                ):
                     if buckets[k] and len(selected) < num_extra_generated:
                         selected.append(buckets[k].pop())
+                        progressed = True
+                if not progressed:
+                    break
 
             train_tasks.extend(selected)
             print(
                 f"  [telecom] official_train={len(official_train_ids)} + "
                 f"disjoint_full_extras={len(selected)} (from {len(candidates)} clean candidates "
-                f"across {len(bucket_keys)} issue categories)"
+                f"across {len(bucket_keys)} issue categories, max_extra_actions={max_extra_actions})"
             )
         except Exception as exc:
             print(

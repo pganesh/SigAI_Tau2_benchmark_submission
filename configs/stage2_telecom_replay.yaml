@@ -1,8 +1,19 @@
-stage_name: stage2_telecom_replay
+# Stage 2 (v10): Continual Learning on Telecom + Frozen-Adapter Airline Reverse-KL Replay
+# Anchored strictly to Stage 1 v10 (`airline_frozen`: 78.12% Airline pass@1, 0.0% empty <think>)
+# sitting on top of `/content/sft_merged_qwen35_9b_v10`:
+#   - Initializes trainable `student` LoRA from `stage1_qwen35_9b_grpo_v10/airline_frozen`
+#   - Loads frozen `airline_frozen` adapter onto the exact same base weights (~0 extra VRAM)
+#   - Runs G=8 Dr.GRPO + Online Hint-Guided Self-Distillation (0/8..2/8 hard Telecom tasks)
+#     + bounded partial-credit env_assertions shaping (+0.25 * met/total on clean failures)
+#     + Schulman k3 Reverse-KL Airline Replay (replay_kl_weight=0.75) on every step!
+#   - Zero leakage: 212 official Telecom train tasks (74 train + 138 category-balanced disjoint full)
+#     are 100% disjoint from the 40 locked blind Telecom holdout tasks + fault combos.
+
+stage_name: stage2_telecom_qwen35_9b_v10
 domain: telecom
 
 model:
-  base_model_id: Qwen/Qwen3.5-9B
+  base_model_id: /content/sft_merged_qwen35_9b_v10
   dtype: bfloat16
   enable_thinking: true
   max_think_tokens_per_turn: 1280
@@ -22,7 +33,7 @@ model:
 critic:
   provider: google-genai
   model: gemini-4-neon
-  fallback_model: gemini-4-hydrogen
+  fallback_model: gemini-3.8-flash
   thinking_level: low
   max_concurrency: 8
   temperature: 0.2
@@ -33,7 +44,7 @@ user_sim:
   train_model: gemini-3.8-flash
   eval_model: gemini-3.8-flash
   temperature: 0.3
-  max_turns: 16
+  max_turns: 32
 
 rollout:
   tasks_per_step: 4
@@ -50,51 +61,71 @@ rollout:
 loss:
   opsd_weight: 0.0
   grpo_weight: 2.0
-  positive_sft_weight: 0.05
+  positive_sft_weight: 0.0
   hint_distill_enabled: true
   hint_rollouts_per_task: 4
   hint_sft_weight: 0.20
   max_hint_wins_per_task: 1
+  hint_max_pass_rate: 0.25
   opsd_adv_clip: 3.0
   gate_opsd_by_first_error_turn: true
   normalize_by_active_tokens: true
+  dr_grpo_length_unbiased: true
   clip_low: 0.20
   clip_high: 0.28
-  kl_ref_weight: 0.025
-  kl_target: 0.05
-  kl_min_weight: 0.01
-  kl_max_weight: 0.10
+  kl_ref_weight: 0.030
+  kl_target: 0.005
+  kl_min_weight: 0.020
+  kl_max_weight: 0.12
   sft_first_epoch_only: true
   chunk_size: 2048
   skip_all_pass_groups: true
   shaping_enabled: true
+  penalty_dropped_rt_legs: 0.50
+  penalty_spurious_mutation: 0.25
+  penalty_missed_mutation: 0.25
+  penalty_premature_transfer: 0.25
+  penalty_max_turns_loop: 0.25
+  penalty_runaway_think: 0.15
+  penalty_placeholder_args: 0.20
+  bonus_partial_env_assertions: 0.25
 
 optim:
-  lr: 1.5e-5
-  min_lr_ratio: 0.15
+  lr: 1.2e-5
+  min_lr_ratio: 0.30
   weight_decay: 0.01
   max_grad_norm: 1.0
-  total_steps: 30
-  warmup_steps: 3
+  total_steps: 20
+  warmup_steps: 2
   ppo_epochs: 2
   use_8bit_adam: false
 
 data:
   train_tasks_path: /content/drive/MyDrive/tau2_opd/data/telecom_train_augmented.json
   holdout_ids_path: /content/drive/MyDrive/tau2_opd/data/holdout_ids.json
+  official_task_ratio: 1.0
+  dev_probe_num_tasks: 12
+  dev_probe_synth_tasks: 0
+  dev_probe_every_steps: 5
+  dev_probe_trials: 4
+  dev_probe_temperature: 0.2
+  dev_probe_user_sim_model: gemini-3.8-flash
+  best_ckpt_min_step: 5
+  adaptive_task_sampling: true
+  min_nonmut_per_batch: 1
 
 replay:
   enabled: true
   domain: airline
-  airline_frozen_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v7/airline_frozen
-  replay_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_train_hard_v7.json
+  airline_frozen_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v10/airline_frozen
+  replay_tasks_path: /content/drive/MyDrive/tau2_opd/data/airline_v10_base_validated.json
   replay_tasks_per_step: 2
   replay_group_size: 2
   replay_kl_weight: 0.75
 
 checkpoint:
-  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage2_telecom_qwen35_9b
-  init_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v7/airline_frozen
+  output_dir: /content/drive/MyDrive/tau2_opd/checkpoints/stage2_telecom_qwen35_9b_v10
+  init_adapter_path: /content/drive/MyDrive/tau2_opd/checkpoints/stage1_qwen35_9b_grpo_v10/airline_frozen
   save_every_steps: 5
-  export_frozen_name: final_student
+  export_frozen_name: telecom_continual_frozen
   seed: 137

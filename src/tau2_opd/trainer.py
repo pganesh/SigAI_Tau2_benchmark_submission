@@ -123,13 +123,18 @@ def task_has_mutating_action(task: Dict[str, Any]) -> bool:
     return any(str(a.get("name", "")) in _MUTATING_TOOLS for a in actions)
 
 
+def _task_bracket_category(task: Dict[str, Any]) -> Optional[str]:
+    m = re.match(r"^\[([^\]]+)\]", str(task.get("id", "")))
+    return m.group(1) if m else None
+
+
 def select_stratified_dev(
     tasks_all: Sequence[Dict[str, Any]],
     n_dev: int,
     seed: int = 12345,
     target_nonmut_ratio: float = 0.50,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Deterministically select a mutation/non-mutation stratified dev split."""
+    """Deterministically select a mutation/non-mutation (+ Telecom category) stratified dev split."""
     if n_dev <= 0 or len(tasks_all) <= 8:
         return [], list(tasks_all)
     n_dev = min(n_dev, len(tasks_all) - 8)
@@ -150,8 +155,39 @@ def select_stratified_dev(
         rem -= extra_mut
         target_non += min(rem, max(0, max_non_dev - target_non))
 
-    chosen_mut = set(dev_rng.sample(mut_idx, k=target_mut)) if target_mut > 0 else set()
-    chosen_non = set(dev_rng.sample(non_idx, k=target_non)) if target_non > 0 else set()
+    # If tasks have bracketed domain categories (e.g. Telecom [service_issue]/[mms_issue]/[mobile_data_issue]),
+    # sample proportionally across categories within each mut/nonmut bucket so rare categories (service_issue)
+    # are always represented in the dev probe. Airline tasks (no bracket prefixes) keep exact legacy sampling.
+    cats_present = {c for t in tasks_all if (c := _task_bracket_category(t)) is not None}
+    if len(cats_present) >= 2:
+        def _sample_cat_balanced(pool_indices: List[int], k: int) -> set[int]:
+            if k <= 0 or not pool_indices:
+                return set()
+            by_cat: Dict[str, List[int]] = {}
+            for idx in pool_indices:
+                cat = _task_bracket_category(tasks_all[idx]) or "other"
+                by_cat.setdefault(cat, []).append(idx)
+            for lst in by_cat.values():
+                dev_rng.shuffle(lst)
+            picked: set[int] = set()
+            # 1. Guarantee >=1 task from every category present in this bucket (rarest first)
+            for cat in sorted(by_cat.keys(), key=lambda c: (len(by_cat[c]), c)):
+                if len(picked) < k and by_cat[cat]:
+                    picked.add(by_cat[cat].pop())
+            # 2. Fill remaining proportionally to category sizes
+            rem_cats = sorted(by_cat.keys(), key=lambda c: (-len(by_cat[c]), c))
+            while len(picked) < k and any(by_cat.values()):
+                for cat in rem_cats:
+                    if len(picked) < k and by_cat[cat]:
+                        picked.add(by_cat[cat].pop())
+            return picked
+
+        chosen_mut = _sample_cat_balanced(mut_idx, target_mut)
+        chosen_non = _sample_cat_balanced(non_idx, target_non)
+    else:
+        chosen_mut = set(dev_rng.sample(mut_idx, k=target_mut)) if target_mut > 0 else set()
+        chosen_non = set(dev_rng.sample(non_idx, k=target_non)) if target_non > 0 else set()
+
     dev_indices = chosen_mut | chosen_non
     if len(dev_indices) < n_dev:
         leftover = [i for i in range(len(tasks_all)) if i not in dev_indices]
@@ -212,7 +248,7 @@ def is_hint_win_grounded(ep: EpisodeResult) -> bool:
                 if rid and rid not in inspected_reservations:
                     return False
             # Any IDs/flight numbers passed to mutating tools must be grounded in prior context
-            for id_key in ("reservation_id", "user_id", "payment_id"):
+            for id_key in ("reservation_id", "user_id", "payment_id", "customer_id", "line_id", "bill_id"):
                 val = str(args.get(id_key, "")).strip()
                 if val and val not in observed_text:
                     return False
@@ -266,7 +302,25 @@ def classify_episode_failure(ep: EpisodeResult) -> str:
         if exp_mut and not exec_mut:
             return "missed_db_action"
         return "wrong_db_args"
+    if details.get("action_match") is False:
+        return "action_mismatch"
+    env_asserts = details.get("env_assertions")
+    if isinstance(env_asserts, list) and env_asserts:
+        n_met = sum(1 for a in env_asserts if isinstance(a, dict) and a.get("met"))
+        if n_met == 0:
+            return "env_assertion_none"
+        if n_met < len(env_asserts):
+            return "env_assertion_partial"
     return "other_failure"
+
+
+def _rank_hint_win(ep: EpisodeResult) -> Tuple[int, int, int]:
+    """Prefer `<think>`-intact hint wins over empty-`<think>` shortcuts, then shorter turns."""
+    emp_t, t_chars, tot_t = episode_think_stats(ep)
+    avg_c = t_chars / max(1, tot_t)
+    emp_r = emp_t / max(1, tot_t)
+    poor_think = 1 if (avg_c < 80.0 or emp_r > 0.60) else 0
+    return (poor_think, ep.num_assistant_turns, len(ep.turns))
 
 
 def update_adaptive_kl_weight(
@@ -766,7 +820,7 @@ class SingleGPUContinualTrainer:
             cap = max(1, int(self.cfg.loss.max_hint_wins_per_task))
             for g_idx in sorted(wins_by_task.keys()):
                 w_eps = wins_by_task[g_idx]
-                w_eps.sort(key=lambda e: (e.num_assistant_turns, len(e.turns)))
+                w_eps.sort(key=_rank_hint_win)
                 hint_wins.extend(w_eps[:cap])
         else:
             # Batch path (used when opsd_weight > 0)
@@ -863,14 +917,7 @@ class SingleGPUContinualTrainer:
                     n_hint_solved_tasks = len(wins_by_task)
                     cap = max(1, int(self.cfg.loss.max_hint_wins_per_task))
                     for g_idx, w_eps in wins_by_task.items():
-                        def _hint_win_rank(e: EpisodeResult) -> Tuple[int, int, int]:
-                            emp_t, t_chars, tot_t = episode_think_stats(e)
-                            avg_c = t_chars / max(1, tot_t)
-                            emp_r = emp_t / max(1, tot_t)
-                            # Strongly prefer <think>-intact wins over empty-<think> shortcuts!
-                            poor_think = 1 if (avg_c < 80.0 or emp_r > 0.60) else 0
-                            return (poor_think, e.num_assistant_turns, len(e.turns))
-                        w_eps.sort(key=_hint_win_rank)
+                        w_eps.sort(key=_rank_hint_win)
                         hint_wins.extend(w_eps[:cap])
 
         # Hand VRAM back to PyTorch
@@ -1063,6 +1110,7 @@ class SingleGPUContinualTrainer:
         miss_t, tot_t = episode_missing_close_think_count(ep)
         forced_t, _ = episode_forced_close_think_count(ep)
         details = ep.eval_details or {}
+        env_asserts = details.get("env_assertions")
         rec: Dict[str, Any] = {
             "step": step_num,
             "split": split,
@@ -1076,6 +1124,13 @@ class SingleGPUContinualTrainer:
             "forced_close_think_turns": forced_t,
             "assistant_turns": tot_t,
             "db_match": details.get("db_match"),
+            "action_match": details.get("action_match"),
+            "env_assertions_met": (
+                sum(1 for a in env_asserts if isinstance(a, dict) and a.get("met"))
+                if isinstance(env_asserts, list)
+                else None
+            ),
+            "env_assertions_total": len(env_asserts) if isinstance(env_asserts, list) else None,
             "missing_communicate_info": details.get("missing_communicate_info") or [],
             "expected_tools": [str(a.get("name", "")) for a in (ep.expected_actions or [])],
             "executed_tools": [
@@ -1190,9 +1245,10 @@ class SingleGPUContinualTrainer:
                     penalty_max_turns_loop=self.cfg.loss.penalty_max_turns_loop,
                     penalty_runaway_think=self.cfg.loss.penalty_runaway_think,
                     penalty_placeholder_args=self.cfg.loss.penalty_placeholder_args,
+                    bonus_partial_env_assertions=self.cfg.loss.bonus_partial_env_assertions,
                 )
                 shaped_rewards.append(s_rew)
-                if pens:
+                if s_rew < ep.reward - 1e-9:
                     shaped_penalty_count += 1
             grpo_advs = compute_dr_grpo_group_advantages(
                 shaped_rewards, valid_mask=valid_mask
@@ -1756,8 +1812,10 @@ class SingleGPUContinualTrainer:
         )
 
         self._setup_model_and_optimizer()
+        self._offload_torch_model()
         self.vllm.start()
         self.vllm.sleep()
+        self._load_torch_model_to_gpu()
 
         # Step 0 baseline dev probe at T=0.2 before any gradient updates
         if self.step == 0 and self.dev_tasks and self.cfg.data.dev_probe_every_steps > 0:
@@ -1818,6 +1876,12 @@ class SingleGPUContinualTrainer:
                 if int(metrics.get("api_error_eps", 0)) > 0
                 else ""
             )
+            replay_tag = (
+                f" rep_p1={metrics.get('replay_airline_pass_at_1', -1.0):.3f}"
+                f" rep_kl={metrics.get('replay_kl', 0.0):.4f}"
+                if self.cfg.replay.enabled
+                else ""
+            )
             print(
                 f"[{self.cfg.stage_name}] step={self.step}/{self.cfg.optim.total_steps} "
                 f"pass@1={metrics['domain_pass_at_1']:.3f} "
@@ -1831,7 +1895,7 @@ class SingleGPUContinualTrainer:
                 f"kl_ref={metrics['kl_ref']:.4f} "
                 f"kl_w={metrics.get('kl_ref_weight', self.current_kl_weight):.4f} "
                 f"clip={metrics['clip_fraction']:.3f} "
-                f"critiques={int(metrics['num_critiques'])}{api_err_tag}",
+                f"critiques={int(metrics['num_critiques'])}{replay_tag}{api_err_tag}",
                 flush=True,
             )
 
