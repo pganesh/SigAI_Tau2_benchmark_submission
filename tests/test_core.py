@@ -2242,6 +2242,96 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         dev_cats = {str(t["id"]).split("]")[0].lstrip("[") for t in dev_t}
         self.assertEqual(dev_cats, {"service_issue", "mobile_data_issue", "mms_issue"})
 
+    def test_stage2_retail_continual_support(self) -> None:
+        from tau2_opd.config import load_config
+        from tau2_opd.env_wrapper import EpisodeResult
+        from tau2_opd.eval_continual import DomainMetrics, render_continual_eval_table
+        from tau2_opd.trainer import classify_episode_failure, is_hint_win_grounded
+
+        # 1. Stage 2 Retail YAML loads & validates cleanly
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "stage2_retail_replay.yaml")
+        self.assertEqual(cfg.domain, "retail")
+        self.assertEqual(cfg.model.base_model_id, "/content/sft_merged_qwen35_9b_v10")
+        self.assertTrue(cfg.replay.enabled)
+        self.assertEqual(cfg.replay.domain, "airline")
+        self.assertIn("stage1_qwen35_9b_grpo_v10/airline_frozen", str(cfg.checkpoint.init_adapter_path))
+        self.assertIn("retail_train_official.json", cfg.data.train_tasks_path)
+        self.assertEqual(cfg.loss.positive_sft_weight, 0.0)
+
+        # 2. Retail order grounding requires get_order_details & grounded IDs
+        ep_bad = EpisodeResult(
+            task_id="r1",
+            domain="retail",
+            reward=1.0,
+            turns=[
+                ChatTurn(role="user", content="Cancel my order #W12345"),
+                ChatTurn(
+                    role="assistant",
+                    content='<think>cancel</think>\n<tool_call>{"name": "cancel_pending_order", "arguments": {"order_id": "#W12345", "reason": "no longer needed"}}</tool_call>',
+                    tool_calls=[{"name": "cancel_pending_order", "arguments": {"order_id": "#W12345", "reason": "no longer needed"}}],
+                ),
+            ],
+            policy_text="p",
+            num_assistant_turns=1,
+            terminated_reason="user_stop",
+        )
+        self.assertFalse(is_hint_win_grounded(ep_bad))
+        ep_ok = EpisodeResult(
+            task_id="r2",
+            domain="retail",
+            reward=1.0,
+            turns=[
+                ChatTurn(role="user", content="Cancel #W12345"),
+                ChatTurn(
+                    role="assistant",
+                    content="<think>inspect</think>",
+                    tool_calls=[{"name": "get_order_details", "arguments": {"order_id": "#W12345"}}],
+                ),
+                ChatTurn(role="tool", content='{"order_id": "#W12345", "status": "pending"}'),
+                ChatTurn(
+                    role="assistant",
+                    content="<think>cancel</think>",
+                    tool_calls=[{"name": "cancel_pending_order", "arguments": {"order_id": "#W12345", "reason": "no longer needed"}}],
+                ),
+            ],
+            policy_text="p",
+            num_assistant_turns=2,
+            terminated_reason="user_stop",
+        )
+        self.assertTrue(is_hint_win_grounded(ep_ok))
+
+        # 3. NL assertion failure classification
+        ep_nl = EpisodeResult(
+            task_id="r3",
+            domain="retail",
+            reward=0.0,
+            turns=[ChatTurn(role="assistant", content="<think>ok</think>\nDone.")],
+            policy_text="p",
+            eval_details={"db_match": True, "nl_assertions_match": False},
+            num_assistant_turns=1,
+            terminated_reason="user_stop",
+        )
+        self.assertEqual(classify_episode_failure(ep_nl), "nl_assertion_only")
+
+        # 4. 3-domain continual eval table renders Airline + Retail + Telecom + Airline BWT
+        table = render_continual_eval_table(
+            {
+                "Stage 1 (Airline)": {
+                    "airline": DomainMetrics("airline", 20, 8, 0.78, 0.50, 8),
+                    "retail": DomainMetrics("retail", 40, 4, 0.74, 0.55, 4),
+                    "telecom": DomainMetrics("telecom", 40, 4, 0.97, 0.88, 4),
+                },
+                "Stage 2 (Retail + Replay)": {
+                    "airline": DomainMetrics("airline", 20, 8, 0.77, 0.50, 8),
+                    "retail": DomainMetrics("retail", 40, 4, 0.86, 0.70, 4),
+                    "telecom": DomainMetrics("telecom", 40, 4, 0.96, 0.85, 4),
+                },
+            }
+        )
+        self.assertIn("Retail `pass@1`", table)
+        self.assertIn("Airline Backward Transfer (BWT)", table)
+        self.assertIn("-1.0 pts", table)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -508,6 +508,61 @@ def audit_telecom(tasks: List[Dict[str, Any]], holdout_path: str | Path) -> Tupl
     return failures, warnings
 
 
+def audit_retail(tasks: List[Dict[str, Any]], holdout_path: str | Path) -> Tuple[List[str], List[str]]:
+    """Audit Retail training dataset against live Retail tools, DB structure, and holdout lock."""
+    from tau2.registry import registry  # type: ignore
+
+    assert_no_holdout_leakage(tasks, holdout_path, domain="retail")
+    env = registry.get_env_constructor("retail")()
+    agent_tools = {t.name for t in env.get_tools()}
+    retail_mut_tools = (
+        "cancel_pending_order",
+        "exchange_delivered_order_items",
+        "modify_pending_order_address",
+        "modify_pending_order_items",
+        "modify_pending_order_payment",
+        "modify_user_address",
+        "return_delivered_order_items",
+    )
+
+    tool_counts: Counter[str] = Counter()
+    nl_cnt = 0
+    comm_cnt = 0
+    nonmut_cnt = 0
+    multi_mut = 0
+    for t in tasks:
+        ec = t.get("evaluation_criteria") or {}
+        acts = ec.get("actions") or []
+        muts = [str(a.get("name", "")) for a in acts if str(a.get("name", "")) in retail_mut_tools]
+        for m in set(muts):
+            tool_counts[m] += 1
+        if not muts:
+            nonmut_cnt += 1
+        if len(muts) >= 2:
+            multi_mut += 1
+        if ec.get("nl_assertions"):
+            nl_cnt += 1
+        if ec.get("communicate_info"):
+            comm_cnt += 1
+
+    print("=== RETAIL DATASET COVERAGE AUDIT ===")
+    print(f"Total train tasks: {len(tasks)} | Holdout leakage: 0 | Non-mutating/transfer: {nonmut_cnt} | Multi-mutation: {multi_mut} | NL assertions: {nl_cnt} | Communicate info: {comm_cnt}\n")
+    print("Mutating tool coverage (tasks using tool):")
+    for tool in retail_mut_tools:
+        print(f"  - {tool:34s}: {tool_counts.get(tool, 0):3d}")
+
+    failures: List[str] = []
+    warnings: List[str] = []
+    for tool in retail_mut_tools:
+        if tool_counts.get(tool, 0) == 0:
+            warnings.append(f"Retail mutating tool `{tool}` has 0 tasks in train split.")
+    if len(tasks) < 40:
+        failures.append(f"Retail train split has only {len(tasks)} tasks (expected >=40).")
+    if not agent_tools:
+        failures.append("Retail environment exposed 0 agent tools.")
+    return failures, warnings
+
+
 def audit_diagnostics(diag_path: str | Path) -> Tuple[List[str], List[str]]:
     """Post-Run Failure-to-Data Audit on task_diagnostics.jsonl."""
     rows = [
@@ -602,7 +657,7 @@ def audit_diagnostics(diag_path: str | Path) -> Tuple[List[str], List[str]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--domain", choices=["airline", "telecom"], required=True)
+    parser.add_argument("--domain", choices=["airline", "telecom", "retail"], required=True)
     parser.add_argument("--input", type=str, required=True, help="Path to *_train_augmented.json")
     parser.add_argument("--holdout-ids", type=str, default="data/holdout_ids.json")
     parser.add_argument("--diagnostics", type=str, default=None, help="Optional task_diagnostics.jsonl for post-run audit")
@@ -613,6 +668,8 @@ def main() -> None:
     tasks = load_tasks_json(args.input)
     if args.domain == "airline":
         failures, warnings = audit_airline(tasks, args.holdout_ids)
+    elif args.domain == "retail":
+        failures, warnings = audit_retail(tasks, args.holdout_ids)
     else:
         failures, warnings = audit_telecom(tasks, args.holdout_ids)
 

@@ -161,7 +161,7 @@ class TrainConfig:
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def validate(self) -> None:
-        if self.domain not in {"airline", "telecom"}:
+        if self.domain not in {"airline", "telecom", "retail"}:
             raise ValueError(f"Unsupported domain: {self.domain}")
         if self.rollout.group_size < 1:
             raise ValueError("rollout.group_size must be >= 1")

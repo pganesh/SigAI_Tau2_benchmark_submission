@@ -68,6 +68,13 @@ _MUTATING_TOOLS = {
     "enable_roaming",
     "disable_roaming",
     "send_payment_request",
+    "cancel_pending_order",
+    "exchange_delivered_order_items",
+    "modify_pending_order_address",
+    "modify_pending_order_items",
+    "modify_pending_order_payment",
+    "modify_user_address",
+    "return_delivered_order_items",
 }
 
 
@@ -218,6 +225,7 @@ def is_hint_win_grounded(ep: EpisodeResult) -> bool:
     """
     observed_chunks: List[str] = []
     inspected_reservations: set[str] = set()
+    inspected_orders: set[str] = set()
     for turn in ep.turns:
         if turn.role in ("user", "tool", "user_tool_result"):
             observed_chunks.append(str(turn.content))
@@ -235,6 +243,11 @@ def is_hint_win_grounded(ep: EpisodeResult) -> bool:
                 if rid:
                     inspected_reservations.add(rid)
                 continue
+            if name == "get_order_details":
+                oid = str(args.get("order_id", "")).strip()
+                if oid:
+                    inspected_orders.add(oid)
+                continue
             if name not in _MUTATING_TOOLS:
                 continue
             # Mutating an existing reservation requires inspecting it first
@@ -247,11 +260,37 @@ def is_hint_win_grounded(ep: EpisodeResult) -> bool:
                 rid = str(args.get("reservation_id", "")).strip()
                 if rid and rid not in inspected_reservations:
                     return False
+            # Mutating an existing Retail order requires inspecting it first
+            if name in (
+                "cancel_pending_order",
+                "exchange_delivered_order_items",
+                "modify_pending_order_address",
+                "modify_pending_order_items",
+                "modify_pending_order_payment",
+                "return_delivered_order_items",
+            ):
+                oid = str(args.get("order_id", "")).strip()
+                if oid and oid not in inspected_orders:
+                    return False
             # Any IDs/flight numbers passed to mutating tools must be grounded in prior context
-            for id_key in ("reservation_id", "user_id", "payment_id", "customer_id", "line_id", "bill_id"):
+            for id_key in (
+                "reservation_id",
+                "user_id",
+                "payment_id",
+                "payment_method_id",
+                "order_id",
+                "customer_id",
+                "line_id",
+                "bill_id",
+            ):
                 val = str(args.get(id_key, "")).strip()
                 if val and val not in observed_text:
                     return False
+            for list_key in ("item_ids", "new_item_ids"):
+                for iid in args.get(list_key) or []:
+                    s_iid = str(iid).strip()
+                    if s_iid and s_iid not in observed_text:
+                        return False
             for pay in args.get("payment_methods") or []:
                 if isinstance(pay, dict):
                     pid = str(pay.get("payment_id", "")).strip()
@@ -294,6 +333,8 @@ def classify_episode_failure(ep: EpisodeResult) -> str:
     missing_comm = details.get("missing_communicate_info") or []
     if db_match is True and missing_comm:
         return "communicate_info_only"
+    if db_match is True and details.get("nl_assertions_match") is False:
+        return "nl_assertion_only"
     if db_match is False:
         exec_mut = [n for n in exec_names if n in _MUTATING_TOOLS]
         exp_mut = [n for n in expected_names if n in _MUTATING_TOOLS]

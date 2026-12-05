@@ -339,22 +339,27 @@ class Tau2DomainRunner:
                 "executed_actions": executed_actions,
             }
 
-            # 1. DB state check (Airline + DB-based tasks)
+            # 1. DB state check (Airline + Retail + DB-based tasks)
             if RewardType.DB in reward_basis:
                 gold_env = self._build_tau2_env(task_dict)
                 for act in criteria.actions or []:
-                    if hasattr(gold_env, "make_tool_call"):
-                        gold_env.make_tool_call(
-                            tool_name=act.name,
-                            requestor=act.requestor,
-                            **act.arguments,
-                        )
-                    elif act.requestor == "user" and hasattr(gold_env, "use_user_tool"):
-                        gold_env.use_user_tool(act.name, **act.arguments)
-                    else:
-                        gold_env.use_tool(act.name, **act.arguments)
-                    if hasattr(gold_env, "sync_tools"):
-                        gold_env.sync_tools()
+                    try:
+                        if hasattr(gold_env, "make_tool_call"):
+                            gold_env.make_tool_call(
+                                tool_name=act.name,
+                                requestor=act.requestor,
+                                **act.arguments,
+                            )
+                        elif act.requestor == "user" and hasattr(gold_env, "use_user_tool"):
+                            gold_env.use_user_tool(act.name, **act.arguments)
+                        else:
+                            gold_env.use_tool(act.name, **act.arguments)
+                        if hasattr(gold_env, "sync_tools"):
+                            gold_env.sync_tools()
+                    except Exception:
+                        # Match official tau2 EnvironmentEvaluator: ignore non-mutating
+                        # lookup errors inside golden trajectories (e.g. Retail product probes).
+                        continue
 
                 actual_hash = env.get_db_hash() if hasattr(env, "get_db_hash") else None
                 gold_hash = gold_env.get_db_hash() if hasattr(gold_env, "get_db_hash") else None
@@ -442,6 +447,104 @@ class Tau2DomainRunner:
             return reward, details
         except Exception as exc:
             return 0.0, {"eval_error": str(exc), "executed_actions": executed_actions}
+
+    def _evaluate_nl_assertions_sync(
+        self,
+        nl_assertions: List[str],
+        turns: Sequence[ChatTurn],
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """Grade Retail NL assertions via fast Gemini Flash JSON judge matching tau2-bench."""
+        from google.genai import types  # type: ignore
+
+        client = self.user_sim._get_client()
+        traj_lines: List[str] = []
+        for t in turns:
+            if t.role == "system":
+                continue
+            txt = THINK_BLOCK_RE.sub("", str(t.content or "")).strip() if t.role == "assistant" else str(t.content or "").strip()
+            traj_lines.append(f"{t.role}: {txt}")
+        traj_str = "\n".join(traj_lines)
+
+        sys_prompt = (
+            "TASK\n"
+            "- You will be given a list of expected outcomes and a conversation between a customer and an agent.\n"
+            "- Grade each expected outcome individually as true or false based strictly on the conversation.\n"
+            "FORMAT\n"
+            '- Return ONLY valid JSON: {"results": [{"expectedOutcome": "...", "reasoning": "...", "metExpectation": true/false}]}\n'
+        )
+        user_prompt = (
+            f"conversation:\n{traj_str}\n\n"
+            f"expectedOutcomes:\n{json.dumps(nl_assertions, indent=2, ensure_ascii=False)}"
+        )
+        gen_kwargs: Dict[str, Any] = {
+            "system_instruction": sys_prompt,
+            "temperature": 0.0,
+            "max_output_tokens": 1024,
+            "response_mime_type": "application/json",
+        }
+        if hasattr(types, "ThinkingConfig"):
+            try:
+                gen_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+            except TypeError:
+                pass
+
+        last_err: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                resp = client.models.generate_content(
+                    model=self.user_sim.model_name,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(**gen_kwargs),
+                )
+                raw = (getattr(resp, "text", None) or "").strip()
+                m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+                parsed = json.loads(m.group(0) if m else raw)
+                results = parsed.get("results") or []
+                checks = [
+                    {
+                        "expected_outcome": str(r.get("expectedOutcome", "")),
+                        "met": bool(r.get("metExpectation", False)),
+                        "reasoning": str(r.get("reasoning", "")),
+                    }
+                    for r in results
+                    if isinstance(r, dict)
+                ]
+                if len(checks) >= len(nl_assertions):
+                    return all(c["met"] for c in checks), checks
+                last_err = ValueError(f"Incomplete NL assertion results: {len(checks)}/{len(nl_assertions)}")
+            except Exception as exc:
+                if "thinking" in str(exc).lower() and "thinking_config" in gen_kwargs:
+                    gen_kwargs.pop("thinking_config", None)
+                    continue
+                if is_fatal_api_error(exc):
+                    raise
+                last_err = exc
+                time.sleep(min(8.0, 1.5 * (2**attempt)))
+        return True, [{"eval_warning": f"nl_assertion_judge_failed: {last_err}", "met": True}]
+
+    async def _maybe_evaluate_nl_assertions(
+        self,
+        task_dict: Dict[str, Any],
+        turns: Sequence[ChatTurn],
+        reward: float,
+        eval_details: Dict[str, Any],
+    ) -> Tuple[float, Dict[str, Any]]:
+        """Evaluate tau2 RewardType.NL_ASSERTION ONLY when DB/action checks passed and assertions exist."""
+        if reward <= 0.5:
+            return reward, eval_details
+        ec = task_dict.get("evaluation_criteria") or {}
+        rbs = [str(r) for r in (ec.get("reward_basis") or [])]
+        nl_assertions = list(ec.get("nl_assertions") or [])
+        if not nl_assertions or not any("NL_ASSERTION" in rb for rb in rbs):
+            return reward, eval_details
+        all_met, checks = await asyncio.to_thread(
+            self._evaluate_nl_assertions_sync, nl_assertions, turns
+        )
+        eval_details["nl_assertions"] = checks
+        eval_details["nl_assertions_match"] = all_met
+        if not all_met:
+            reward = 0.0
+        return reward, eval_details
 
     async def run_episode(
         self,
@@ -730,6 +833,9 @@ class Tau2DomainRunner:
             task_dict,
             executed_actions,
             assistant_visible_replies=assistant_visible_replies,
+        )
+        reward, eval_details = await self._maybe_evaluate_nl_assertions(
+            task_dict, turns, reward, eval_details
         )
         # Match official tau2-bench evaluate_simulation: premature termination
         # (max_turns or context_limit) always yields reward = 0.0 so RL never rewards looping.

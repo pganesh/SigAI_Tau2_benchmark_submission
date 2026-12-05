@@ -26,6 +26,13 @@ _SHAPING_MUTATING_TOOLS = {
     "enable_roaming",
     "disable_roaming",
     "send_payment_request",
+    "cancel_pending_order",
+    "exchange_delivered_order_items",
+    "modify_pending_order_address",
+    "modify_pending_order_items",
+    "modify_pending_order_payment",
+    "modify_user_address",
+    "return_delivered_order_items",
 }
 
 _PLACEHOLDER_EXACT = {

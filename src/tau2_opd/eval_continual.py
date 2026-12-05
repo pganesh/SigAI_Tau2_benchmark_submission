@@ -57,23 +57,43 @@ def compute_backward_transfer(
 def render_continual_eval_table(
     results: Dict[str, Dict[str, DomainMetrics]],
 ) -> str:
-    """Render a GitHub-flavored Markdown comparison table across checkpoints."""
-    lines = [
-        "| Checkpoint | Airline `pass@1` | Airline `pass^k` | Telecom `pass@1` | Telecom `pass^k` |",
-        "| :--- | :---: | :---: | :---: | :---: |",
-    ]
-    for ckpt_name, dom_map in results.items():
-        a = dom_map.get("airline")
-        t = dom_map.get("telecom")
-        a1 = f"{a.pass_at_1 * 100:.1f}%" if a else "—"
-        ak = f"{a.pass_pow_k * 100:.1f}%" if a else "—"
-        t1 = f"{t.pass_at_1 * 100:.1f}%" if t else "—"
-        tk = f"{t.pass_pow_k * 100:.1f}%" if t else "—"
-        lines.append(f"| **{ckpt_name}** | {a1} | {ak} | {t1} | {tk} |")
+    """Render a GitHub-flavored Markdown comparison table across checkpoints (2- or 3-domain)."""
+    has_retail = any("retail" in dom_map for dom_map in results.values())
+    if has_retail:
+        lines = [
+            "| Checkpoint | Airline `pass@1` | Airline `pass^k` | Retail `pass@1` | Retail `pass^k` | Telecom `pass@1` | Telecom `pass^k` |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        for ckpt_name, dom_map in results.items():
+            a = dom_map.get("airline")
+            r = dom_map.get("retail")
+            t = dom_map.get("telecom")
+            a1 = f"{a.pass_at_1 * 100:.1f}%" if a else "—"
+            ak = f"{a.pass_pow_k * 100:.1f}%" if a else "—"
+            r1 = f"{r.pass_at_1 * 100:.1f}%" if r else "—"
+            rk = f"{r.pass_pow_k * 100:.1f}%" if r else "—"
+            t1 = f"{t.pass_at_1 * 100:.1f}%" if t else "—"
+            tk = f"{t.pass_pow_k * 100:.1f}%" if t else "—"
+            lines.append(f"| **{ckpt_name}** | {a1} | {ak} | {r1} | {rk} | {t1} | {tk} |")
+    else:
+        lines = [
+            "| Checkpoint | Airline `pass@1` | Airline `pass^k` | Telecom `pass@1` | Telecom `pass^k` |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+        ]
+        for ckpt_name, dom_map in results.items():
+            a = dom_map.get("airline")
+            t = dom_map.get("telecom")
+            a1 = f"{a.pass_at_1 * 100:.1f}%" if a else "—"
+            ak = f"{a.pass_pow_k * 100:.1f}%" if a else "—"
+            t1 = f"{t.pass_at_1 * 100:.1f}%" if t else "—"
+            tk = f"{t.pass_pow_k * 100:.1f}%" if t else "—"
+            lines.append(f"| **{ckpt_name}** | {a1} | {ak} | {t1} | {tk} |")
 
-    if "Stage 1 (Airline)" in results and "Stage 2 (Telecom + Replay)" in results:
-        s1 = results["Stage 1 (Airline)"].get("airline")
-        s2 = results["Stage 2 (Telecom + Replay)"].get("airline")
+    s1_map = results.get("Stage 1 (Airline)")
+    s2_map = results.get("Stage 2 (Telecom + Replay)") or results.get("Stage 2 (Retail + Replay)")
+    if s1_map and s2_map:
+        s1 = s1_map.get("airline")
+        s2 = s2_map.get("airline")
         if s1 and s2:
             bwt1 = compute_backward_transfer(s1.pass_at_1, s2.pass_at_1) * 100
             bwtk = compute_backward_transfer(s1.pass_pow_k, s2.pass_pow_k) * 100
