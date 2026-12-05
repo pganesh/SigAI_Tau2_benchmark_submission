@@ -2181,20 +2181,28 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         )
         self.assertLess(_rank_hint_win(ep_grounded), _rank_hint_win(ep_empty_thk))
 
-        # 4. Post-mutation read-tool counter reset in env_wrapper (no false duplicate warning)
+        # 4. Post-mutation read-tool counter reset AND sync_tools() invocation in env_wrapper
         runner = Tau2DomainRunner("telecom", UserSimConfig(max_turns=8))
 
         class _FakeTelecomEnv:
+            def __init__(self): self.sync_calls = 0
             def get_policy(self): return "Telecom policy."
             def get_tools(self): return []
             def use_tool(self, name, **kwargs): return f"{name}_ok"
+            def use_user_tool(self, name, **kwargs): return f"user_{name}_ok"
+            def sync_tools(self): self.sync_calls += 1
 
-        runner._build_tau2_env = lambda task: _FakeTelecomEnv()  # type: ignore[method-assign]
+        fake_env = _FakeTelecomEnv()
+        runner._build_tau2_env = lambda task: fake_env  # type: ignore[method-assign]
         runner._evaluate_tau2 = lambda env, t, acts, assistant_visible_replies=None: (1.0, {})  # type: ignore[method-assign]
         u_step = {"n": 0}
         async def _fake_user(sys_p, hist, user_tools=None):
             u_step["n"] += 1
-            return ("Fix my line.", []) if u_step["n"] == 1 else ("Thanks! ###STOP###", [])
+            if u_step["n"] == 1:
+                return ("Fix my line.", [{"name": "telecom:check_status_bar", "arguments": {}}])
+            if u_step["n"] == 2:
+                return ("Status checked, fix my line.", [])
+            return ("Thanks! ###STOP###", [])
         runner.user_sim.respond = _fake_user  # type: ignore[method-assign]
         a_step = {"n": 0}
         async def _fake_policy(msgs):
@@ -2209,6 +2217,8 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
 
         ep_rt = asyncio.run(runner.run_episode({"id": "[service_issue]x", "user_scenario": {"instructions": "x"}}, _fake_policy))
         self.assertEqual(ep_rt.terminated_reason, "user_stop")
+        # 1 user tool call + 3 agent tool calls = 4 sync_tools() calls!
+        self.assertEqual(fake_env.sync_calls, 4)
         tool_turns = [t.content for t in ep_rt.turns if t.role == "tool"]
         self.assertTrue(all("already ran this exact read tool" not in c for c in tool_turns))
 

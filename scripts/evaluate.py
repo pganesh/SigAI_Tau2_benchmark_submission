@@ -110,7 +110,7 @@ async def run_all(args: argparse.Namespace) -> None:
                 holdout_ids_path=args.holdout_ids,
                 user_sim_cfg=dom_user_sim_cfg,
                 trials=dom_trials,
-                chunk_tasks=8,
+                chunk_tasks=14 if dom_trials <= 4 else 8,
                 eval_mode=False,
                 label=name,
                 transcripts_path=transcripts_path,

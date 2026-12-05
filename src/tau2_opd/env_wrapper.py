@@ -351,6 +351,8 @@ class Tau2DomainRunner:
                         gold_env.use_user_tool(act.name, **act.arguments)
                     else:
                         gold_env.use_tool(act.name, **act.arguments)
+                    if hasattr(gold_env, "sync_tools"):
+                        gold_env.sync_tools()
 
                 actual_hash = env.get_db_hash() if hasattr(env, "get_db_hash") else None
                 gold_hash = gold_env.get_db_hash() if hasattr(gold_env, "get_db_hash") else None
@@ -530,6 +532,8 @@ class Tau2DomainRunner:
                     uargs = ucall.get("arguments", {})
                     try:
                         ures = env.use_user_tool(uname, **uargs)
+                        if hasattr(env, "sync_tools"):
+                            env.sync_tools()
                         ures_str = (
                             ures
                             if isinstance(ures, str)
@@ -636,6 +640,8 @@ class Tau2DomainRunner:
                         break
                     try:
                         tool_res = env.use_tool(name, **args)
+                        if hasattr(env, "sync_tools"):
+                            env.sync_tools()
                         res_str = (
                             tool_res
                             if isinstance(tool_res, str)
