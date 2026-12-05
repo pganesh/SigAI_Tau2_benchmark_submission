@@ -2332,6 +2332,15 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertIn("Airline Backward Transfer (BWT)", table)
         self.assertIn("-1.0 pts", table)
 
+        # 5. Transient 429 RESOURCE_EXHAUSTED with Google's "billing details" footer is NOT fatal
+        from tau2_opd.critic import is_fatal_api_error
+        err_429 = RuntimeError(
+            "429 RESOURCE_EXHAUSTED: You exceeded your current quota, please check your plan "
+            "and billing details. Please retry in 8.4s."
+        )
+        self.assertFalse(is_fatal_api_error(err_429))
+        self.assertTrue(is_fatal_api_error(RuntimeError("402 Payment Required: billing depleted")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -194,7 +194,7 @@ class GeminiUserSimulator:
         raw = ""
         native_tool_calls: List[Dict[str, Any]] = []
         last_err: Optional[Exception] = None
-        max_retries = 5
+        max_retries = 8
         for attempt in range(max_retries):
             try:
                 resp = client.models.generate_content(
@@ -234,7 +234,14 @@ class GeminiUserSimulator:
                         f"Fatal Gemini user-simulator API error on '{self.model_name}': {exc}"
                     ) from exc
                 last_err = exc
-                backoff = min(15.0, 1.5 * (2**attempt))
+                err_str = str(exc)
+                m_delay = re.search(r"retry in\s+([0-9]+(?:\.[0-9]+)?)s", err_str, flags=re.I)
+                if m_delay:
+                    backoff = min(35.0, float(m_delay.group(1)) + 2.0)
+                elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    backoff = min(30.0, 8.0 * (attempt + 1))
+                else:
+                    backoff = min(15.0, 1.5 * (2**attempt))
                 time.sleep(backoff)
 
         if last_err is not None and not raw and not native_tool_calls:

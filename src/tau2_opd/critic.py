@@ -102,22 +102,30 @@ def resolve_gemini_api_key() -> str:
 
 
 def is_fatal_api_error(exc: Exception) -> bool:
-    """Return True for non-retryable auth/billing/model errors (401/402/403/404)."""
+    """Return True for non-retryable auth/billing/model errors (401/402/403/404).
+
+    Transient 429 per-minute rate limits include Google's generic "check your plan
+    and billing details" footer, so 429 / rate-limit errors (without depleted-credit
+    or 401/402/403/404 markers) are explicitly treated as retryable (non-fatal).
+    """
     msg = f"{type(exc).__name__}: {exc}".lower()
-    fatal_markers = (
+    hard_fatal = (
         "401",
         "402",
         "403",
         "404",
         "prepayment credits",
         "credits are depleted",
-        "billing",
         "api_key_invalid",
         "permission_denied",
         "unauthenticated",
         "not_found",
     )
-    return any(m in msg for m in fatal_markers)
+    if any(m in msg for m in hard_fatal):
+        return True
+    if any(m in msg for m in ("429", "rate-limits", "retrydelay", "per minute")):
+        return False
+    return "billing" in msg
 
 
 def preflight_gemini_check(models: Sequence[str], api_key: Optional[str] = None) -> None:
