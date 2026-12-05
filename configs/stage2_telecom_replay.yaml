@@ -17,7 +17,7 @@ model:
   dtype: bfloat16
   enable_thinking: true
   max_think_tokens_per_turn: 1280
-  max_seq_len: 24576
+  max_seq_len: 32768
   lora_r: 32
   lora_alpha: 64
   lora_dropout: 0.0
@@ -44,7 +44,7 @@ user_sim:
   train_model: gemini-3.8-flash
   eval_model: gemini-3.8-flash
   temperature: 0.3
-  max_turns: 32
+  max_turns: 48
 
 rollout:
   tasks_per_step: 4

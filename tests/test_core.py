@@ -623,11 +623,11 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         # Stage 2 Telecom continual replay config (v10: anchored to merged Self-SFT + airline_frozen)
         self.assertEqual(c2.model.base_model_id, "/content/sft_merged_qwen35_9b_v10")
         self.assertEqual(c2.model.max_think_tokens_per_turn, 1280)
-        self.assertEqual(c2.model.max_seq_len, 24576)
+        self.assertEqual(c2.model.max_seq_len, 32768)
         self.assertTrue(c2.replay.enabled)
         self.assertIn("airline_v10_base_validated.json", str(c2.replay.replay_tasks_path))
         self.assertEqual(c1.user_sim.max_turns, 24)
-        self.assertEqual(c2.user_sim.max_turns, 32)
+        self.assertEqual(c2.user_sim.max_turns, 48)
 
     def test_sft_trajectory_header_strip_and_token_weighting(self) -> None:
         from tau2_opd.masking import build_sft_trajectory, strip_decorative_think_headers
@@ -2077,9 +2077,18 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertTrue(cfg.replay.enabled)
         self.assertIn("stage1_qwen35_9b_grpo_v10/airline_frozen", str(cfg.checkpoint.init_adapter_path))
         self.assertIn("stage1_qwen35_9b_grpo_v10/airline_frozen", str(cfg.replay.airline_frozen_adapter_path))
-        self.assertGreaterEqual(cfg.user_sim.max_turns, 32)
+        self.assertGreaterEqual(cfg.user_sim.max_turns, 48)
+        self.assertGreaterEqual(cfg.model.max_seq_len, 32768)
         self.assertEqual(cfg.loss.positive_sft_weight, 0.0)
         self.assertGreater(cfg.loss.bonus_partial_env_assertions, 0.0)
+
+        # 1b. Telecom user-tool name sanitizer strips namespace prefixes & trailing spaces
+        from tau2_opd.env_wrapper import _sanitize_user_tool_name
+        valid_ut = {"check_network_status", "reset_apn_settings", "toggle_data"}
+        self.assertEqual(_sanitize_user_tool_name("telecom:check_network_status", valid_ut), "check_network_status")
+        self.assertEqual(_sanitize_user_tool_name("device:reset_apn_settings", valid_ut), "reset_apn_settings")
+        self.assertEqual(_sanitize_user_tool_name("toggle_data ", valid_ut), "toggle_data")
+        self.assertEqual(_sanitize_user_tool_name("telecom_check_network_status", valid_ut), "check_network_status")
 
         # 2. Bounded partial-credit env_assertions shaping on clean Telecom failures
         ep_partial = EpisodeResult(

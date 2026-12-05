@@ -103,6 +103,19 @@ def format_tools_for_system_prompt(
     )
 
 
+def _sanitize_user_tool_name(raw_name: str, valid_names: Optional[set[str]] = None) -> str:
+    """Normalize minor LLM user-sim formatting slips (trailing space, `telecom:` / `device:` prefix)."""
+    name = str(raw_name or "").strip()
+    if ":" in name:
+        name = name.split(":")[-1].strip()
+    if valid_names and name not in valid_names:
+        for pref in ("telecom_", "device_", "user_", "phone_"):
+            if name.startswith(pref) and name[len(pref) :] in valid_names:
+                name = name[len(pref) :]
+                break
+    return name
+
+
 class GeminiUserSimulator:
     """Fast async user simulator via `google-genai` (supports Telecom user tools)."""
 
@@ -484,6 +497,12 @@ class Tau2DomainRunner:
         user_visible_history: List[Dict[str, str]] = []
         executed_actions: List[Dict[str, Any]] = []
 
+        valid_user_tool_names: set[str] = {
+            str((s.get("function") or s).get("name", ""))
+            for s in (user_tool_schemas or [])
+            if isinstance(s, dict)
+        }
+
         async def _resolve_user_tool_calls(
             reply_text: str,
             pending_calls: List[Dict[str, Any]],
@@ -496,7 +515,7 @@ class Tau2DomainRunner:
                     break
                 ran_any = True
                 called_desc = ", ".join(
-                    f"{c['name']}({json.dumps(c.get('arguments', {}), ensure_ascii=False)})"
+                    f"{_sanitize_user_tool_name(c['name'], valid_user_tool_names)}({json.dumps(c.get('arguments', {}), ensure_ascii=False)})"
                     for c in pending_calls
                 )
                 history_buf.append(
@@ -507,7 +526,7 @@ class Tau2DomainRunner:
                 )
                 tool_feedback_parts: List[str] = []
                 for ucall in pending_calls:
-                    uname = ucall["name"]
+                    uname = _sanitize_user_tool_name(ucall["name"], valid_user_tool_names)
                     uargs = ucall.get("arguments", {})
                     try:
                         ures = env.use_user_tool(uname, **uargs)
