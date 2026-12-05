@@ -2196,8 +2196,12 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         runner._build_tau2_env = lambda task: fake_env  # type: ignore[method-assign]
         runner._evaluate_tau2 = lambda env, t, acts, assistant_visible_replies=None: (1.0, {})  # type: ignore[method-assign]
         u_step = {"n": 0}
+        seen_user_histories: List[List[Dict[str, str]]] = []
+        seen_user_sys: List[str] = []
         async def _fake_user(sys_p, hist, user_tools=None):
             u_step["n"] += 1
+            seen_user_sys.append(sys_p)
+            seen_user_histories.append([dict(m) for m in hist])
             if u_step["n"] == 1:
                 return ("Fix my line.", [{"name": "telecom:check_status_bar", "arguments": {}}])
             if u_step["n"] == 2:
@@ -2219,6 +2223,11 @@ class TestBatchedVLLMRolloutManager(unittest.TestCase):
         self.assertEqual(ep_rt.terminated_reason, "user_stop")
         # 1 user tool call + 3 agent tool calls = 4 sync_tools() calls!
         self.assertEqual(fake_env.sync_calls, 4)
+        # User-sim history MUST record canonical <user_tool_call> tags (NEVER `[Called device tools:` prose!)
+        all_hist_text = "\n".join(m["content"] for h in seen_user_histories for m in h)
+        self.assertIn("<user_tool_call>", all_hist_text)
+        self.assertNotIn("[Called device tools:", all_hist_text)
+        self.assertIn("Do NOT emit ###STOP###", seen_user_sys[0])
         tool_turns = [t.content for t in ep_rt.turns if t.role == "tool"]
         self.assertTrue(all("already ran this exact read tool" not in c for c in tool_turns))
 

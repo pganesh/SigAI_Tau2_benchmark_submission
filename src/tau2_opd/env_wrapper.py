@@ -168,8 +168,10 @@ class GeminiUserSimulator:
             sys_text += (
                 "\n\nYou also have phone/device tools you MUST call whenever the agent asks you "
                 "to check settings, toggle a setting, run a test, or perform a device action "
-                "(never invent or guess device state). To invoke a device tool, output:\n"
+                "(never invent or guess device state). To invoke a device tool, ALWAYS output:\n"
                 "<user_tool_call>{\"name\": \"...\", \"arguments\": {...}}</user_tool_call>\n"
+                "NEVER describe a tool call in brackets or prose without emitting the exact "
+                "<user_tool_call>{...}</user_tool_call> tag. "
                 "After you receive a [SYSTEM DEVICE OUTPUT] message, report those exact results "
                 "clearly to the support agent.\n"
                 f"Device tool schemas:\n{json.dumps(user_tools, ensure_ascii=False)}"
@@ -486,9 +488,11 @@ class Tau2DomainRunner:
         )
         user_sys_prompt = (
             "You are simulating a customer interacting with a support agent.\n"
-            "Stay strictly in character, reveal details naturally as asked, and end "
-            "the conversation with ###STOP### once your goal is completely resolved "
-            "or the agent definitively refuses per policy.\n\n"
+            "Stay strictly in character and reveal details naturally as asked.\n"
+            "End the conversation with ###STOP### ONLY AFTER your goal is completely resolved "
+            "or the agent has definitively refused with no further action or transfer pending. "
+            "Do NOT emit ###STOP### in the same message where you ask the agent to transfer you "
+            "to a human agent or take another action — wait for the agent to complete it first.\n\n"
             f"Your scenario & instructions:\n{json.dumps(user_instructions, ensure_ascii=False)}"
         )
 
@@ -516,14 +520,22 @@ class Tau2DomainRunner:
                 if not (pending_calls and hasattr(env, "use_user_tool")):
                     break
                 ran_any = True
-                called_desc = ", ".join(
-                    f"{_sanitize_user_tool_name(c['name'], valid_user_tool_names)}({json.dumps(c.get('arguments', {}), ensure_ascii=False)})"
+                canonical_calls = "\n".join(
+                    "<user_tool_call>"
+                    + json.dumps(
+                        {
+                            "name": _sanitize_user_tool_name(c["name"], valid_user_tool_names),
+                            "arguments": c.get("arguments", {}),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "</user_tool_call>"
                     for c in pending_calls
                 )
                 history_buf.append(
                     {
                         "role": "user",
-                        "content": f"{reply_text}\n[Called device tools: {called_desc}]".strip(),
+                        "content": f"{reply_text}\n{canonical_calls}".strip(),
                     }
                 )
                 tool_feedback_parts: List[str] = []
