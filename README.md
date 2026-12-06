@@ -1,72 +1,110 @@
 # tau2-opd-continual
 
-Continual learning for **τ²-bench Airline → Telecom** using **Frontier-Guided On-Policy Self-Distillation (OPSD) + GRPO** and **Frozen-Adapter Replay OPD**, engineered to run on a single **Google Colab Ultra 80GB GPU (A100/H100)**.
+Single-GPU continual post-training for **$\tau^2$-Bench (`Airline` $\rightarrow$ `Retail` + `Telecom`)** on **`Qwen/Qwen3.5-9B`**, using **On-Policy Self-SFT**, **Merged-Ref Stabilized Dr.GRPO + Grounded Hint Self-Distillation**, and **Zero-Extra-VRAM Frozen-Adapter Schulman $k_3$ Reverse-KL Replay**.
+
+Engineered to run end-to-end on a **single 80–96GB GPU** (Google Colab Ultra — Blackwell RTX PRO 6000 96GB / A100 80GB / H100 80GB). See [`PAPER.md`](PAPER.md) for the complete technical writeup, ablations, forensics, and official `taubench.com` submission guide.
+
+---
+
+## Headline Results (`Qwen/Qwen3.5-9B`, Locked Official Holdout Splits)
+
+| Checkpoint | Airline `pass@1` (`p^8`) | Retail `pass@1` (`p^4`) | Telecom `pass@1` (`p^4`) | **3-Domain Macro** | Airline BWT |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Base `Qwen/Qwen3.5-9B`** | `73.75%` (`50.0%`) | `76.88%` (`50.0%`) | `96.88%` (`87.5%`) | **`82.50%`** | — |
+| **Stage 1 (`v10 airline_frozen`)** | `78.12%` (`55.0%`) | **`90.00%`** (`80.0%`) | `96.88%` (`87.5%`) | **`88.33%`** (`+5.83`) | `0.00` (anchor) |
+| **Stage 2 Retail Step 10** ⭐ | **`79.38%`** (`55.0%`) | `88.75%` (`70.0%`) | `98.12%` (`92.5%`) | **`88.75%` (`+6.25`)** | **`+1.25 pts`** |
+| **Stage 2 Retail Step 20 (`final_student`)** | `78.12%` (`50.0%`) | `85.00%` (`70.0%`) | **`98.75%`** (`95.0%`) | `87.29%` (`+4.79`) | **`+0.00 pts`** |
+
+---
 
 ## Architecture Overview
 
-- **Base & Student:** `Qwen/Qwen3-14B` (`bf16` + LoRA `r=32`, `alpha=64`), Thinking Mode ON with a per-turn `<think>` budget cap (`768` tokens).
-- **Frontier Critic:** `gemini-4-neon` (via `google-genai`, fallback `gemini-4-hydrogen`) — called **only on failed rollouts** to diagnose the first error turn, violated policy rule, and corrective action.
-- **Privileged Self-Teacher:** The exact same `Qwen3-14B` weights in memory (`0` extra VRAM), conditioned on `<privileged_guidance>` containing the frontier critique and expected actions, producing exact token-level reverse-KL advantages.
-- **Training User Simulator:** `gemini-4-hydrogen` (async parallel API, `0` Colab VRAM, reliable Telecom user-side device tool calling). Official test evaluation uses `gemini-4-neon`.
-- **Stage 1 → Stage 2 Continual Learning (No Forgetting):**
-  1. **Stage 1 (Airline):** Train `student` LoRA with Hybrid OPSD + Dr.GRPO (`G=4`) on verified synthetic + train Airline tasks. Save & freeze as `airline_frozen`.
-  2. **Stage 2 (Telecom + Replay):** Initialize `student` from `airline_frozen`, keep `airline_frozen` loaded on the same base weights (~150MB), and train each batch with **80% Telecom Hybrid OPSD+GRPO** + **20% Airline on-policy rollouts** anchored via unbiased Schulman `k3` reverse-KL to `airline_frozen` (`0` Airline API calls in Stage 2).
+1. **Stage 1A — On-Policy Self-SFT + Layer-5 Base-Model Validation ([`scripts/collect_onpolicy_sft.py`](scripts/collect_onpolicy_sft.py), [`scripts/train_sft.py`](scripts/train_sft.py)):**
+   - Collects `Qwen/Qwen3.5-9B`'s own verified (`reward == 1.0`), grounded, `<think>`-intact trajectories and auto-quarantines base-unsolvable synthetic tasks.
+   - Trains a gentle Rank-32 LoRA (`lr=1e-5`, `think_token_weight=0.70`, 2 epochs) and merges into clean BF16 weights (`/content/sft_merged_qwen35_9b_v10`), eliminating Base's `32.2%` empty `<think>` down to `0.0%`.
+2. **Stage 1B — Merged-Ref Stabilized `G=8` Dr.GRPO + Grounded Online Hint Self-Distillation ([`configs/stage1_airline_grpo.yaml`](configs/stage1_airline_grpo.yaml)):**
+   - Anchors KL directly to the merged post-SFT weights via `disable_adapter()` (`0` extra VRAM), uses length-unbiased Dr.GRPO, full-batch gradient scaling, deterministic verifier shaping on failures only, and grounded policy-rule hints on `0/8–2/8` hard tasks. Exports `airline_frozen`.
+3. **Stage 2 — Continual Domain Expansion + Frozen-Adapter Reverse-KL Replay ([`configs/stage2_retail_replay.yaml`](configs/stage2_retail_replay.yaml), [`configs/stage2_telecom_replay.yaml`](configs/stage2_telecom_replay.yaml)):**
+   - Initializes trainable `student` LoRA from `airline_frozen` while keeping a frozen `airline_frozen` copy (~150 MB) loaded on the exact same BF16 base weights.
+   - Runs `4` on-policy Airline replay rollouts per step (`0` critic API calls) anchored via Schulman $k_3$ reverse-KL (`replay_kl_weight = 0.75`), preventing catastrophic forgetting (`+1.25 pts` positive BWT at Step 10, `+0.00 pts` at Step 20).
+
+---
 
 ## Repository Layout
 
 ```text
 tau2-opd-continual/
+├── PAPER.md                                  # Full technical paper & taubench.com submission guide
+├── README.md
+├── pyproject.toml
+├── requirements-colab.txt                    # Pinned Colab GPU dependencies (vLLM, PEFT, FLA, google-genai)
 ├── configs/
-│   ├── stage1_airline.yaml
-│   └── stage2_telecom_replay.yaml
+│   ├── stage1_airline_sft.yaml               # Stage 1A On-Policy Self-SFT + merge
+│   ├── stage1_airline_grpo.yaml              # Stage 1B Airline G=8 Dr.GRPO + Hint Self-Distill
+│   ├── stage2_retail_replay.yaml             # Stage 2 Retail + Frozen-Adapter Airline Replay (40k ctx)
+│   └── stage2_telecom_replay.yaml            # Optional Stage 2 Telecom + Airline Replay (48 turns)
+├── data/
+│   ├── holdout_ids.json                      # Locked official disjoint train/test splits (0 leakage!)
+│   ├── airline_train_hard_v10.json           # 30 official train + 121 Layer-4 verified Airline tasks
+│   ├── retail_train_official.json            # 74 official Retail train tasks
+│   └── telecom_train_augmented.json          # 74 official train + 138 category-balanced Telecom tasks
 ├── notebooks/
-│   └── colab_ultra_continual_opd.ipynb
+│   └── colab_ultra_continual_opd.ipynb       # Unattended Colab Ultra notebook (Stage 1 + Stage 2 + 3-domain eval)
 ├── scripts/
-│   ├── run_data_gen.py
-│   ├── train.py
-│   └── evaluate.py
+│   ├── run_data_gen.py                       # Build locked holdouts & synthetic/augmented train sets
+│   ├── verify_synthetic_solvability.py       # Layer-4 end-to-end frontier verification & pruning
+│   ├── audit_dataset_coverage.py             # Gate-2 strict coverage & 7-check per-record compliance audit
+│   ├── collect_onpolicy_sft.py               # Stage 1A on-policy trajectory collector & Layer-5 validator
+│   ├── train_sft.py                          # Stage 1A LoRA SFT + BF16 merge
+│   ├── train.py                              # 4-phase single-GPU continual Dr.GRPO + Replay trainer
+│   ├── evaluate.py                           # Multi-checkpoint 3-domain pass@1, pass^k & BWT evaluator
+│   └── export_merged_model.py                # Export standalone merged BF16 HF model for vllm/tau2 submit
 ├── src/tau2_opd/
-│   ├── config.py          # Typed YAML config dataclasses
-│   ├── masking.py         # Strict assistant-only masking & privileged prompt alignment
-│   ├── critic.py          # Async google-genai frontier critic (gemini-4-neon / hydrogen)
-│   ├── losses.py          # Chunked logprobs, Hybrid OPSD+Dr.GRPO, Schulman k3 replay KL
-│   ├── env_wrapper.py     # Async tau2-bench wrapper (Airline + dual-control Telecom)
-│   ├── rollout_vllm.py    # Single-GPU vLLM sleep-mode + LoRA hot-swap + <think> capper
-│   ├── trainer.py         # 4-phase single-GPU continual trainer + Drive auto-resume
-│   ├── data_gen.py        # Holdout lock, Airline synthetic gen, Telecom compositional gen
-│   └── eval_continual.py  # pass@1, pass^4, and Backward Transfer (BWT) evaluator
+│   ├── config.py                             # Typed YAML configuration dataclasses
+│   ├── data_gen.py                           # Holdout lock, Airline synthetic gen, Telecom balanced loader
+│   ├── env_wrapper.py                        # Async tau2-bench wrapper (DB, ACTION, ENV_ASSERTION, NL_ASSERTION, sync_tools)
+│   ├── critic.py                             # Async google-genai frontier critic (with 429 retry handling)
+│   ├── masking.py                            # Assistant-only masking & privileged teacher alignment
+│   ├── losses.py                             # Chunked logprobs, length-unbiased Dr.GRPO, shaping, Schulman k3 KL
+│   ├── rollout_vllm.py                       # Single-GPU vLLM micro-batcher, sleep-mode, LoRA hot-swap & <think> cap
+│   ├── trainer.py                            # Single-GPU continual trainer + Drive auto-resume + dev probe
+│   └── eval_continual.py                     # Exact combinatorial pass^k & 3-domain BWT table renderer
 └── tests/
-    └── test_core.py       # CPU-runnable unit tests (zero GPU required)
+    └── test_core.py                          # 41 unit tests covering every invariant (39 CPU + 2 GPU torch)
 ```
 
-## Quick Start
+---
 
-### 1. Run Local CPU Verification (Before Using Colab GPUs)
+## Quick Start & End-to-End Reproduction
+
+### 1. Local Verification (No GPU Required)
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e . pytest
+git clone --depth 1 https://github.com/sierra-research/tau2-bench.git .tools/tau2-bench
+pip install -e .tools/tau2-bench
+
+# Run full unit test suite (39 CPU tests + 2 torch tests when torch is installed)
+TAU2_DATA_DIR=.tools/tau2-bench/data PYTHONPATH=src pytest -v
+
+# Run Gate-2 strict dataset coverage & per-record compliance audits
+TAU2_DATA_DIR=.tools/tau2-bench/data PYTHONPATH=src python scripts/audit_dataset_coverage.py --domain airline --input data/airline_train_hard_v10.json --strict
+TAU2_DATA_DIR=.tools/tau2-bench/data PYTHONPATH=src python scripts/audit_dataset_coverage.py --domain retail  --input data/retail_train_official.json --strict
+TAU2_DATA_DIR=.tools/tau2-bench/data PYTHONPATH=src python scripts/audit_dataset_coverage.py --domain telecom --input data/telecom_train_augmented.json --strict
 ```
 
-### 2. Run on Google Colab Ultra (1× A100/H100 80GB)
-Open `notebooks/colab_ultra_continual_opd.ipynb` in Colab:
-1. Add `GEMINI_API_KEY` (and `HF_TOKEN` if needed) to Colab **Secrets**.
-2. Mount Google Drive for automatic checkpoint persistence across 24h runs.
-3. Run data generation (locks official `tau2-bench` test splits before generating any training task):
-   ```bash
-   python scripts/run_data_gen.py --output-dir /content/drive/MyDrive/tau2_opd/data
-   ```
-4. Run Stage 1 (Airline):
-   ```bash
-   python scripts/train.py --config configs/stage1_airline.yaml
-   ```
-5. Run Stage 2 (Telecom + Airline Frozen-Adapter OPD Replay):
-   ```bash
-   python scripts/train.py --config configs/stage2_telecom_replay.yaml
-   ```
-6. Run Official Continual Learning Evaluation (`pass@1`, `pass^4`, and Backward Transfer `BWT`):
-   ```bash
-   python scripts/evaluate.py \
-     --base-model Qwen/Qwen3-14B \
-     --stage1-adapter /content/drive/MyDrive/tau2_opd/checkpoints/stage1_airline/airline_frozen \
-     --stage2-adapter /content/drive/MyDrive/tau2_opd/checkpoints/stage2_telecom/final_student \
-     --trials 4
-   ```
+### 2. Full Single-GPU Reproduction on Google Colab Ultra (1× 80–96GB GPU)
+1. Upload the distribution bundle (`tau2_opd_colab_bundle.zip`) to Google Drive `MyDrive/` and open `notebooks/colab_ultra_continual_opd.ipynb` in Colab Ultra.
+2. Add `GEMINI_API_KEY` (and optional `HF_TOKEN`) to Colab **Secrets**.
+3. Run **Cells 1 → 5** (mount Drive, unpack repo/data, install `requirements-colab.txt` + `tau2-bench`, verify all `41/41` GPU unit tests).
+4. **Stage 1 Airline (~5.5h, Cell 6):** Runs `collect_onpolicy_sft.py` $\rightarrow$ `train_sft.py` $\rightarrow$ SFT holdout gate $\rightarrow$ 20-step `train.py --config configs/stage1_airline_grpo.yaml` $\rightarrow$ Airline holdout eval, exporting `airline_frozen`.
+5. **Stage 2 Retail + Airline Replay & Unified 3-Domain Eval (~3.2h, Cell 9):** Runs Base Retail eval (cached) $\rightarrow$ 20-step `train.py --config configs/stage2_retail_replay.yaml` $\rightarrow$ unified 3-domain evaluation (`Airline` $20\times 8$, `Retail` $40\times 4$, `Telecom` $40\times 4$) reporting exact `pass@1`, `pass^k`, 3-domain macro average, and Airline BWT.
+
+### 3. Export Merged Checkpoint for `vllm serve` / Official `taubench.com` Submission
+```bash
+python scripts/export_merged_model.py \
+  --base-model /content/sft_merged_qwen35_9b_v10 \
+  --adapter /content/drive/MyDrive/tau2_opd/checkpoints/stage2_retail_qwen35_9b_v10/step_0010 \
+  --output-dir /content/tau2_qwen35_9b_continual_v10_s10
+```
+See **Section 7 of [`PAPER.md`](PAPER.md)** for the complete `vllm serve` $\rightarrow$ `tau2 run` $\rightarrow$ `tau2 submit prepare` $\rightarrow$ `tau2 submit validate` workflow for submitting a `"custom"` entry to `sierra-research/tau2-bench`.
