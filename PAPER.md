@@ -1,9 +1,9 @@
-# Single-GPU Continual Post-Training of a 9B Reasoning Agent on τ²-Bench: On-Policy Self-SFT, Verified Dr.GRPO, and Zero-Forgetting Frozen-Adapter Reverse-KL Replay
+# SigAI-9B-OPD: Single-GPU Continual Post-Training of a 9B Reasoning Agent on τ²-Bench via On-Policy Self-SFT, Verified Dr.GRPO, and Frozen-Adapter Reverse-KL Replay
 
-**Model Family:** `Qwen/Qwen3.5-9B` (BF16 + Rank-32 LoRA, Thinking Mode ON)  
-**Target Benchmark:** $\tau^2$-Bench (`Airline`, `Retail`, `Telecom`) — Custom Continual Post-Training Entry  
+**Model Name / Organization:** `SigAI-9B-OPD` (`SigAI`) — built on `Qwen/Qwen3.5-9B` (BF16 + Rank-32 LoRA, Thinking Mode ON)  
+**Target Benchmark:** $\tau^2$-Bench (`Airline`, `Retail`, `Telecom`) — Official Leaderboard Submission ([`sierra-research/tau2-bench` PR #858](https://github.com/sierra-research/tau2-bench/pull/858))  
 **Compute Budget:** Single GPU (`1× 80–96GB` Google Colab Ultra — Blackwell RTX PRO 6000 / A100 / H100)  
-**Repository:** `tau2-opd-continual`
+**Repository:** [`https://github.com/pganesh/SigAI_Tau2_benchmark_submission`](https://github.com/pganesh/SigAI_Tau2_benchmark_submission)
 
 ---
 
@@ -14,9 +14,11 @@ Post-training open-weight reasoning agents for multi-turn, policy-constrained to
 Our pipeline combines three core mechanisms:
 1. **On-Policy Self-SFT + Layer-5 Base-Model Validation (Stage 1A):** Rather than distilling from a cross-family frontier model (which induces distribution shock and degrades base performance), we harvest `Qwen/Qwen3.5-9B`'s own verified, `<think>`-intact winning rollouts and gently SFT-merge them into clean BF16 weights. This eliminates the base model's `32.2%` empty-`<think>` shortcutting down to `0.0%` without regressing holdout accuracy.
 2. **Merged-Ref Stabilized Dr.GRPO + Grounded Online Hint Self-Distillation (Stage 1B):** Anchoring KL regularization directly to the merged post-SFT weights (via PEFT `disable_adapter()`), we train `G=8` length-unbiased Dr.GRPO with deterministic verifier shaping, full-batch gradient normalization, and policy-rule-only critic hints on hard `0/8–2/8` groups. On Airline alone, this lifts locked holdout `pass@1` from **`73.75% → 78.12%` (`+4.37 pts`)** and induces an unexpected **`+13.12 pt` zero-shot forward transfer on Retail (`76.88% → 90.00%`, `pass^4: 50.0% → 80.0%`)**.
-3. **Zero-Extra-VRAM Frozen-Adapter Reverse-KL Replay (Stage 2):** Continuing sequentially onto Retail, we load the frozen Stage 1 LoRA (`airline_frozen`, ~150 MB) onto the exact same BF16 backbone alongside the trainable `student` LoRA and apply token-level Schulman $k_3$ reverse-KL anchoring (`weight = 0.75`) on four on-policy Airline rollouts per step. At Step 10, our continual checkpoint reaches **`79.38%` Airline (`+5.63 pts` vs. Base, `+1.25 pts` positive Backward Transfer)**, **`88.75%` Retail (`+11.87 pts`)**, and **`98.12%` Telecom (`pass^4 = 92.5%`)**, lifting the **3-domain macro average from `82.50%` to `88.75%` (`+6.25 pts`)** — and holds exact **`+0.00 pts` BWT (`78.12%`)** through Step 20.
+3. **Zero-Extra-VRAM Frozen-Adapter Reverse-KL Replay (Stage 2):** Continuing sequentially onto Retail, we load the frozen Stage 1 LoRA (`airline_frozen`, ~150 MB) onto the exact same BF16 backbone alongside the trainable `student` LoRA and apply token-level Schulman $k_3$ reverse-KL anchoring (`weight = 0.75`) on four on-policy Airline rollouts per step. At Step 10 (`SigAI-9B-OPD`), our continual checkpoint reaches **`79.38%` Airline (`+5.63 pts` vs. Base, `+1.25 pts` positive Backward Transfer)**, **`88.75%` Retail (`+11.87 pts`)**, and **`98.12%` Telecom (`pass^4 = 92.5%`)**, lifting the **3-domain macro average from `82.50%` to `88.75%` (`+6.25 pts`)** on our controlled holdout harness — and holds exact **`+0.00 pts` BWT (`78.12%`)** through Step 20.
 
-We also report a forensic analysis of six subtle data/RL failure modes encountered during Airline iteration (`v7 → v10`) and four critical harness bugs uncovered in dual-control Telecom and multi-product Retail evaluation — providing a reproducible blueprint and full open-source release for single-GPU continual agent post-training.
+Evaluated unmodified on the **official `tau2-bench` CLI (`gpt-4.1-2025-04-14` user simulator, `4` trials × `278` full `base`-split tasks = `1,112` episodes; submitted in [PR #858](https://github.com/sierra-research/tau2-bench/pull/858))**, **`SigAI-9B-OPD`** achieves an **`87.88%` 3-domain macro `pass^1`** (`72.71%` `pass^4`): **`82.50%` Airline** (`pass^4 = 62.00%`), **`82.02%` Retail** (`pass^4 = 59.65%`), and **`99.12%` zero-shot Telecom** (`452/456`, `pass^4 = 96.49%`). Crucially, on our strictly locked unseen holdout test splits (`20` Airline, `40` Retail, `40` Telecom tasks never seen during training or data generation), this exact official `gpt-4.1-2025-04-14` run achieves **`88.54%` macro `pass^1`** (`82.50%` Airline, `85.00%` Retail, `98.12%` Telecom) — exceeding the full base-split average with zero overfitting.
+
+We also report a forensic analysis of six subtle data/RL failure modes encountered during Airline iteration (`v7 → v10`), four critical harness bugs uncovered in dual-control Telecom and multi-product Retail evaluation, and the `vllm serve` thinking-spiral decoding fix (`presence_penalty = 1.5`) — providing a reproducible blueprint and full open-source release for single-GPU continual agent post-training.
 
 ---
 
@@ -104,7 +106,7 @@ To ensure complete reproducibility and clarity for $\tau^2$-Bench leaderboard re
 | **Hardware** | Single GPU: 1× Colab Ultra Blackwell RTX PRO 6000 96GB / A100 80GB (~5.5h Stage 1 + ~3.0h Stage 2) |
 | **Unit & Audit Suite** | `41` unit tests (`tests/test_core.py`, `41/41` passing on GPU) + strict 3-gate pre-deploy coverage & compliance audits |
 
-> **Note on Official `taubench.com` Leaderboard Submissions:** Results reported in Section 4 were measured on the official `tau2-bench` locked test splits using our custom async vLLM + `gemini-3.8-flash` harness (apples-to-apples across Base, Stage 1, and Stage 2). For an official PR submission to `sierra-research/tau2-bench` (`taubench.com`), Section 7 provides exact instructions to export our merged weights and run the official `tau2 run --benchmark text` CLI (`gpt-4.1` user simulator, full official splits, `"submission_type": "custom"`).
+> **Dual Evaluation Protocol:** We report **both** (1) controlled continual-learning & BWT ablations (Base → Stage 1A → Stage 1B → Stage 2 Step 10/20) on our locked disjoint holdout splits via our async vLLM + `gemini-3.8-flash` harness (Table 2), and (2) the **official unmodified `tau2 run` leaderboard evaluation** of our winning checkpoint (`SigAI-9B-OPD` = Stage 2 Retail Step 10 merged into BF16) using `gpt-4.1-2025-04-14` across all `278` official `base`-split tasks × `4` trials = `1,112` simulations (Table 3, submitted in [`sierra-research/tau2-bench` PR #858](https://github.com/sierra-research/tau2-bench/pull/858)), verified by `tau2 submit validate` and `tau2.scripts.leaderboard.review_submission`.
 
 ---
 
@@ -120,14 +122,30 @@ Table 2 reports our complete 1,440-episode holdout evaluation (`480` episodes pe
 | **Stage 2 Retail Step 10** ⭐ | **`79.38%`** (`55.0%`) | `88.75%` (`70.0%`) | `98.12%` (`92.5%`) | **`88.75%` (`+6.25`)** | **`+1.25 pts`** |
 | **Stage 2 Retail Step 20 (`final_student`)** | `78.12%` (`50.0%`) | `85.00%` (`70.0%`) | **`98.75%`** (`95.0%`) | `87.29%` (`+4.79`) | **`+0.00 pts`** |
 
-### Key Findings
+### 4.1 Official Unmodified `tau2-bench` Leaderboard Evaluation (`SigAI-9B-OPD`, `gpt-4.1-2025-04-14`)
+
+We exported our winning continual checkpoint (`Stage 2 Retail Step 10`) into standalone BF16 weights (`SigAI-9B-OPD`), served it via standard `vllm serve` (`--tool-call-parser qwen3_coder --reasoning-parser qwen3`, `temperature=0.6`, `top_p=0.95`, `presence_penalty=1.5`, `max_tokens=8192`), and executed the **unmodified official `tau2 run` CLI** (`tau2-bench v2.0.0`, `gpt-4.1-2025-04-14` user simulator, `4` trials/task across all `278` official `base`-split tasks = `1,112` simulations). Table 3 reports both the official full `base`-split metrics (verified by `tau2 submit validate` and `review_submission` for [PR #858](https://github.com/sierra-research/tau2-bench/pull/858)) and the strictly unseen locked `test`-split breakdown.
+
+| Domain | Tasks × Trials | Infra Errors | Official `pass^1` | `pass^2` | `pass^3` | `pass^4` | Strictly Unseen `test` `pass^1` (`pass^4`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Airline** | `50 × 4` (`200`) | `0` | **`82.50%`** | `73.00%` | `66.50%` | **`62.00%`** | **`82.50%`** (`60.00%`) *(seen train: `82.50%`)* |
+| **Retail** | `114 × 4` (`456`) | `1` | **`82.02%`** | `71.49%` | `64.47%` | **`59.65%`** | **`85.00%`** (`65.00%`) *(seen train: `80.41%`)* |
+| **Telecom** *(100% 0-shot!)* | `114 × 4` (`456`) | `0` | **`99.12%`** | `98.25%` | `97.37%` | **`96.49%`** | **`98.12%`** (`92.50%`) *(0-shot: `99.66%`)* |
+| **3-Domain Macro Avg** | **`278 × 4` (`1,112`)** | **`1 / 1,112`** | **`87.88%`** | **`80.91%`** | **`76.11%`** | **`72.71%`** | **`88.54%`** (`72.50%`) |
+
+**Key Takeaways from Official `gpt-4.1-2025-04-14` Evaluation:**
+- **Zero Overfitting to Training Splits:** On both domains that saw official training tasks, `SigAI-9B-OPD` matched or outperformed on the strictly unseen locked holdout test split (`82.50%` unseen vs. `82.50%` seen on Airline; `85.00%` unseen vs. `80.41%` seen on Retail), yielding an **`88.54%` unseen-test macro average** (`+0.66 pts` *above* the full `base`-split average `87.88%`).
+- **Near-Perfect Zero-Shot Dual-Control Transfer:** Despite receiving **zero** Telecom training tasks in Stage 1 or Stage 2, `SigAI-9B-OPD` solved **`452 / 456` (`99.12%` `pass^1`, `96.49%` `pass^4`)** official `gpt-4.1-2025-04-14` Telecom simulations with `0` infrastructure errors.
+- **Critical `vllm serve` Decoding Lesson (`presence_penalty = 1.5`):** Under greedy decoding (`temperature = 0.0, max_tokens = 4096`) without our internal `think_budget_capper`, Qwen3.5 entered occasional `<think>` repetition spirals that exhausted `max_tokens` inside `reasoning_content` and returned empty `content = None, tool_calls = None` (`62 / 1,112` `INFRASTRUCTURE_ERROR` crashes in an initial v1 run, dragging Airline down to `70.50%`). Switching to Qwen3.5's official recommended thinking-mode sampling (`temperature = 0.6, top_p = 0.95, presence_penalty = 1.5, max_tokens = 8192`) eliminated `<think>` truncation crashes (`0` infra errors on Airline and Telecom, `1` on Retail) and lifted official Airline from `70.50% → 82.50%` (`+12.0 pts`).
+
+### Key Findings (Continual Learning & BWT)
 
 1. **Zero Catastrophic Forgetting — Positive Backward Transfer (`+1.25 pts`):**
    Frozen-Adapter Schulman $k_3$ Reverse-KL Replay (`replay_kl_weight = 0.75`) held `rep_kl` tightly inside `0.0001 – 0.0006` across all 20 Stage 2 steps. At Step 10, Airline **improved** from `78.12% → 79.38%` (`+5.63 pts` over Base, `+1.25 pts` positive BWT, `0/160` `max_turns`, `0.0%` empty `<think>`), and at Step 20 retained exact `78.12%` (`+0.00 pts` BWT).
 2. **Strong Cross-Domain Positive Forward Transfer (`+13.12 pts` Zero-Shot Retail):**
    Training Stage 1 exclusively on Airline (curing empty `<think>` from `32–45% → 0.0–1.9%` and reinforcing policy-verified tool lookup & confirmation discipline) raised **zero-shot Retail** from **`76.88% → 90.00%` (`+13.12 pts`)** and `pass^4` from **`50.0% → 80.0%` (`+30.0 pts`)**, while Stage 2 simultaneously pushed **zero-shot Telecom** from **`96.88% → 98.12%` (Step 10) → `98.75%` (Step 20, `pass^4 = 95.0%`, `158/160` passing)**.
 3. **Competitive Single-GPU 9B Performance:**
-   Across published 2026 Airline benchmarks (noting protocol differences), our `79.38%` 9B Airline score surpasses published Claude Sonnet 4.5 (`76.4%`) and Qwen3.5-122B-A10B (`77.5%`), and sits in the band of 44×-larger Qwen3.5-397B (`79–81.5%`), while achieving an **`88.75%` 3-domain macro average** on a single Colab GPU.
+   On the official unmodified `tau2-bench` (`gpt-4.1-2025-04-14`) benchmark, our 9B `SigAI-9B-OPD` reaches **`82.50%` Airline**, **`82.02%` Retail**, and **`99.12%` zero-shot Telecom** (**`87.88%` 3-domain macro `pass^1`**, **`72.71%` `pass^4`**) on a single Colab GPU — demonstrating that small open-weight reasoning models can approach frontier multi-domain agent reliability via verified continual RL and reverse-KL replay.
 4. **Harness & Reasoning Health Across All 1,440 Holdout Episodes:**
    `0 / 1,440` `context_limit` crashes; `0.0% – 3.7%` empty `<think>` across all 3 domains (`1,518–1,562c` Airline, `790–810c` Retail, `616–629c` Telecom); `0/160` `max_turns` on both Airline and Telecom at Stage 2 Step 10.
 
@@ -171,15 +189,15 @@ Benchmarking Base `Qwen/Qwen3.5-9B` against published Telecom expectations (`83�
 
 ## 6. Limitations & Future Work
 
-1. **User Simulator & Telecom Persona Friction:** Our single-GPU evaluation uses `gemini-3.8-flash` rather than official `tau2-bench`'s `gpt-4.1` user simulator, and passes `user_scenario["instructions"]` without optional `[PERSONA:Hard]` friction prose on Telecom (which contributes to Telecom's `96.88%` baseline).
-2. **Holdout Splits vs. Full Official Pools:** To maintain zero train/test contamination during continual RL, all reported metrics are strictly on the locked disjoint holdout splits (`20` Airline, `40` Retail, `40` Telecom).
-3. **Scaling Retail Beyond `90%`:** Applying our Layer-4 + Layer-5 verified synthetic generator to Retail (specifically targeting multi-item exchanges/returns and `modify_pending_order_payment`, which has `0` official train tasks) is the clear next lever to prevent small-pool overfitting past Step 10.
+1. **Training-Split Transparency:** Stage 1 trained on `30/50` official Airline `train` tasks (+`121` verified synthetic tasks) and Stage 2 trained on `74/114` official Retail `train` tasks, while Telecom received `0/114` training tasks (`100%` zero-shot). While our official `gpt-4.1-2025-04-14` evaluation confirms zero overfitting (`88.54%` macro on the strictly unseen locked holdout test split vs. `87.88%` on the full `base` split), future iterations can evaluate pure-synthetic Stage 1 + Stage 2 training with `0` official tasks across all three domains.
+2. **Scaling Retail Beyond `85%–90%`:** Applying our Layer-4 + Layer-5 verified synthetic generator to Retail (specifically targeting multi-item exchanges/returns and `modify_pending_order_payment`, which has `0` official train tasks) is the clear next lever to prevent small-pool overfitting past Step 10.
+3. **Continual Stage 3 Expansion:** Extending Frozen-Adapter Reverse-KL Replay to a third sequential stage (e.g., `Airline → Retail → Banking/Knowledge`) using multi-adapter replay anchors is a natural next step.
 
 ---
 
-## 7. Submitting to the Official `taubench.com` Leaderboard
+## 7. Reproducing the Official `taubench.com` Leaderboard Submission (PR #858)
 
-To submit our winning continual checkpoint (`Stage 2 Retail Step 10`) to the official [`sierra-research/tau2-bench`](https://github.com/sierra-research/tau2-bench) leaderboard at [taubench.com](https://taubench.com):
+Our official submission (`sigai-9b-opd_sigai_2026-12-13`) is live at [`sierra-research/tau2-bench` PR #858](https://github.com/sierra-research/tau2-bench/pull/858) with all `1,112` verified trajectories hosted as a GitHub Release asset (`sigai-9b-opd_trajectories_v3.zip`). To reproduce the official `gpt-4.1-2025-04-14` evaluation:
 
 1. **Export a standalone merged BF16 HuggingFace checkpoint** combining `/content/sft_merged_qwen35_9b_v10` + `stage2_retail_qwen35_9b_v10/step_0010`:
    ```bash
@@ -191,13 +209,23 @@ To submit our winning continual checkpoint (`Stage 2 Retail Step 10`) to the off
 2. **Serve the merged model via OpenAI-compatible vLLM endpoint:**
    ```bash
    vllm serve /content/tau2_qwen35_9b_continual_v10_s10 \
-     --served-model-name qwen35-9b-continual-opd \
-     --dtype bfloat16 --max-model-len 40960 --enable-auto-tool-choice --tool-call-parser qwen3_coder
+     --served-model-name SigAI-9B-OPD \
+     --dtype bfloat16 --max-model-len 40960 --gpu-memory-utilization 0.88 \
+     --enable-prefix-caching --enable-auto-tool-choice \
+     --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
+     --trust-remote-code --port 8000
    ```
-3. **Run the official `tau2` CLI evaluation and prepare a `"custom"` submission PR:**
+   *(On Blackwell `sm120` hosts with older NVIDIA drivers, add `--attention-config.backend TRITON_ATTN`.)*
+3. **Run the official `tau2` CLI across all 3 domains (`4` trials each) and verify:**
    ```bash
-   tau2 run --benchmark text --agent-llm openai/qwen35-9b-continual-opd --save-to ./tau2_official_run
-   tau2 submit prepare ./tau2_official_run --output ./qwen35-9b-continual-opd_custom_2026-12-05
-   tau2 submit validate ./qwen35-9b-continual-opd_custom_2026-12-05
+   AGENT_ARGS='{"api_base":"http://localhost:8000/v1","api_key":"EMPTY","temperature":0.6,"top_p":0.95,"presence_penalty":1.5,"max_tokens":8192}'
+   for dom in airline retail telecom; do
+     conc=$([ "$dom" = "telecom" ] && echo 4 || echo 6)
+     tau2 run --domain "$dom" --num-trials 4 \
+       --agent-llm openai/SigAI-9B-OPD --agent-llm-args "$AGENT_ARGS" \
+       --user-llm gpt-4.1-2025-04-14 --user-llm-args '{"num_retries":10}' \
+       --max-concurrency "$conc" --save-to "sigai_9b_opd_${dom}" --auto-resume
+   done
+   tau2 submit verify-trajs data/simulations/sigai_9b_opd_*/results.json
+   tau2 submit validate dist/sigai-9b-opd_sigai_2026-12-13
    ```
-   Set `"submission_type": "custom"` in `benchmark-submission.json`, document our Stage 1A/1B/2 training methodology & zero-leakage splits in `methodology.notes`, link this paper/repository in `references`, and open a PR to `sierra-research/tau2-bench` under `web/leaderboard/public/submissions/` (updating `manifest.json`).

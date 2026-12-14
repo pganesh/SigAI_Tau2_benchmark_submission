@@ -1,18 +1,29 @@
-# tau2-opd-continual
+# SigAI-9B-OPD (`tau2-opd-continual`)
 
 Single-GPU continual post-training for **$\tau^2$-Bench (`Airline` $\rightarrow$ `Retail` + `Telecom`)** on **`Qwen/Qwen3.5-9B`**, using **On-Policy Self-SFT**, **Merged-Ref Stabilized Dr.GRPO + Grounded Hint Self-Distillation**, and **Zero-Extra-VRAM Frozen-Adapter Schulman $k_3$ Reverse-KL Replay**.
 
-Engineered to run end-to-end on a **single 80–96GB GPU** (Google Colab Ultra — Blackwell RTX PRO 6000 96GB / A100 80GB / H100 80GB). See [`PAPER.md`](PAPER.md) for the complete technical writeup, ablations, forensics, and official `taubench.com` submission guide.
+Engineered to run end-to-end on a **single 80–96GB GPU** (Google Colab Ultra — Blackwell RTX PRO 6000 96GB / A100 80GB / H100 80GB). Official `taubench.com` leaderboard submission: **[`sierra-research/tau2-bench` PR #858](https://github.com/sierra-research/tau2-bench/pull/858)**. See [`PAPER.md`](PAPER.md) for the complete technical writeup, ablations, forensics, and reproduction guide.
 
 ---
 
-## Headline Results (`Qwen/Qwen3.5-9B`, Locked Official Holdout Splits)
+## Official `tau2-bench` Leaderboard Results (`SigAI-9B-OPD`, `gpt-4.1-2025-04-14`, 1,112 Episodes)
+
+Evaluated unmodified via `tau2 run` (`tau2-bench v2.0.0`, `gpt-4.1-2025-04-14` user simulator, `4` trials/task, `vllm serve` with `--tool-call-parser qwen3_coder --reasoning-parser qwen3`, `temperature=0.6, top_p=0.95, presence_penalty=1.5, max_tokens=8192`). Verified by `tau2 submit validate` and `tau2.scripts.leaderboard.review_submission`.
+
+| Domain | Tasks × Trials | Official `pass^1` | `pass^2` | `pass^3` | `pass^4` | Strictly Unseen Locked `test` `pass^1` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Airline** | `50 × 4` (`200`) | **`82.50%`** | `73.00%` | `66.50%` | **`62.00%`** | **`82.50%`** *(0 overfitting vs. seen train `82.50%`)* |
+| **Retail** | `114 × 4` (`456`) | **`82.02%`** | `71.49%` | `64.47%` | **`59.65%`** | **`85.00%`** *(+4.6 pts higher than seen train `80.41%`)* |
+| **Telecom** *(100% 0-shot!)* | `114 × 4` (`456`) | **`99.12%`** | `98.25%` | `97.37%` | **`96.49%`** | **`98.12%`** *(p^4 = `92.50%`)* |
+| **3-Domain Macro Avg** | **`278 × 4` (`1,112`)** | **`87.88%`** | **`80.91%`** | **`76.11%`** | **`72.71%`** | **`88.54%`** *(exceeds full base split!)* |
+
+## Continual Learning & BWT Ablations (Locked Holdout Splits, `gemini-3.8-flash`)
 
 | Checkpoint | Airline `pass@1` (`p^8`) | Retail `pass@1` (`p^4`) | Telecom `pass@1` (`p^4`) | **3-Domain Macro** | Airline BWT |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Base `Qwen/Qwen3.5-9B`** | `73.75%` (`50.0%`) | `76.88%` (`50.0%`) | `96.88%` (`87.5%`) | **`82.50%`** | — |
 | **Stage 1 (`v10 airline_frozen`)** | `78.12%` (`55.0%`) | **`90.00%`** (`80.0%`) | `96.88%` (`87.5%`) | **`88.33%`** (`+5.83`) | `0.00` (anchor) |
-| **Stage 2 Retail Step 10** ⭐ | **`79.38%`** (`55.0%`) | `88.75%` (`70.0%`) | `98.12%` (`92.5%`) | **`88.75%` (`+6.25`)** | **`+1.25 pts`** |
+| **Stage 2 Retail Step 10 (`SigAI-9B-OPD`)** ⭐ | **`79.38%`** (`55.0%`) | `88.75%` (`70.0%`) | `98.12%` (`92.5%`) | **`88.75%` (`+6.25`)** | **`+1.25 pts`** |
 | **Stage 2 Retail Step 20 (`final_student`)** | `78.12%` (`50.0%`) | `85.00%` (`70.0%`) | **`98.75%`** (`95.0%`) | `87.29%` (`+4.79`) | **`+0.00 pts`** |
 
 ---
@@ -107,4 +118,4 @@ python scripts/export_merged_model.py \
   --adapter /content/drive/MyDrive/tau2_opd/checkpoints/stage2_retail_qwen35_9b_v10/step_0010 \
   --output-dir /content/tau2_qwen35_9b_continual_v10_s10
 ```
-See **Section 7 of [`PAPER.md`](PAPER.md)** for the complete `vllm serve` $\rightarrow$ `tau2 run` $\rightarrow$ `tau2 submit prepare` $\rightarrow$ `tau2 submit validate` workflow for submitting a `"custom"` entry to `sierra-research/tau2-bench`.
+See **Section 7 of [`PAPER.md`](PAPER.md)** for the complete `vllm serve` $\rightarrow$ `tau2 run` $\rightarrow$ `tau2 submit validate` workflow used for official leaderboard **[PR #858](https://github.com/sierra-research/tau2-bench/pull/858)**.
