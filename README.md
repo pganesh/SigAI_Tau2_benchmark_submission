@@ -1,5 +1,7 @@
 # SigAI-9B-OPD (`tau2-opd-continual`)
 
+**Author:** Panchanathan Ganesh (`pganesh@equatellc.com`) — **Sig AI**
+
 Single-GPU continual post-training for **$\tau^2$-Bench (`Airline` $\rightarrow$ `Retail` + `Telecom`)** on **`Qwen/Qwen3.5-9B`**, using **On-Policy Self-SFT**, **Merged-Ref Stabilized Dr.GRPO + Grounded Hint Self-Distillation**, and **Zero-Extra-VRAM Frozen-Adapter Schulman $k_3$ Reverse-KL Replay**.
 
 Engineered to run end-to-end on a **single 80–96GB GPU** (Google Colab Ultra — Blackwell RTX PRO 6000 96GB / A100 80GB / H100 80GB). Official `taubench.com` leaderboard submission: **[`sierra-research/tau2-bench` PR #858](https://github.com/sierra-research/tau2-bench/pull/858)**. See [`PAPER.md`](PAPER.md) for the complete technical writeup, ablations, forensics, and reproduction guide.

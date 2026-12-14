@@ -1,6 +1,7 @@
 # SigAI-9B-OPD: Single-GPU Continual Post-Training of a 9B Reasoning Agent on τ²-Bench via On-Policy Self-SFT, Verified Dr.GRPO, and Frozen-Adapter Reverse-KL Replay
 
-**Model Name / Organization:** `SigAI-9B-OPD` (`SigAI`) — built on `Qwen/Qwen3.5-9B` (BF16 + Rank-32 LoRA, Thinking Mode ON)  
+**Author:** Panchanathan Ganesh (`pganesh@equatellc.com`) — **Sig AI**  
+**Model Name / Organization:** `SigAI-9B-OPD` (`Sig AI`) — built on `Qwen/Qwen3.5-9B` (BF16 + Rank-32 LoRA, Thinking Mode ON)  
 **Target Benchmark:** $\tau^2$-Bench (`Airline`, `Retail`, `Telecom`) — Official Leaderboard Submission ([`sierra-research/tau2-bench` PR #858](https://github.com/sierra-research/tau2-bench/pull/858))  
 **Compute Budget:** Single GPU (`1× 80–96GB` Google Colab Ultra — Blackwell RTX PRO 6000 / A100 / H100)  
 **Repository:** [`https://github.com/pganesh/SigAI_Tau2_benchmark_submission`](https://github.com/pganesh/SigAI_Tau2_benchmark_submission)
