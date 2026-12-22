@@ -132,7 +132,7 @@ Before training a single step of `v6`, we ran a direct baseline evaluation of **
 Switching to `Qwen/Qwen3.5-9B` delivered **`+32.2 pts` higher `pass@1` and `5×` higher `pass^8`** out of the box while shrinking model VRAM by 36%.
 
 ### B. 100% Pure-Synthetic, Zero-Official-Overlap High-Variance Datasets
-We extended [src/tau2_opd/data_gen.py](file:///Users/pgane/.gemini/antigravity/scratch/tau2-opd-continual/src/tau2_opd/data_gen.py) with **9 new high-variance policy edge-case slots** (covering all 6 forensic failure clusters across `34` slot types total) and generated datasets with **zero overlap against all 50 official Airline tasks** (`34` official users and `56` official reservations strictly excluded):
+We extended [src/tau2_opd/data_gen.py](src/tau2_opd/data_gen.py) with **9 new high-variance policy edge-case slots** (covering all 6 forensic failure clusters across `34` slot types total) and generated datasets with **zero overlap against all 50 official Airline tasks** (`34` official users and `56` official reservations strictly excluded):
 
 1. **RL Task Bank — `data/airline_synth_only_train.json`:**
    - Generated `300` pure-synthetic tasks → auto-pruned `20` unsolvable tasks via Layer-4 live `gemini-4-neon` execution → **`280` 100%-Layer-4-verified pure-synthetic tasks**.
