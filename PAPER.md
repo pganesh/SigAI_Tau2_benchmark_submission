@@ -4,7 +4,8 @@
 **Model Name / Organization:** `SigAI-9B-OPD` (`Sig AI`) — built on `Qwen/Qwen3.5-9B` (BF16 + Rank-32 LoRA, Thinking Mode ON)  
 **Target Benchmark:** $\tau^2$-Bench (`Airline`, `Retail`, `Telecom`) — Official Leaderboard Submission ([`sierra-research/tau2-bench` PR #858](https://github.com/sierra-research/tau2-bench/pull/858))  
 **Compute Budget:** Single GPU (`1× 80–96GB` Google Colab Ultra — Blackwell RTX PRO 6000 / A100 / H100)  
-**Repository:** [`https://github.com/pganesh/SigAI_Tau2_benchmark_submission`](https://github.com/pganesh/SigAI_Tau2_benchmark_submission)
+**Repository:** [`https://github.com/pganesh/SigAI_Tau2_benchmark_submission`](https://github.com/pganesh/SigAI_Tau2_benchmark_submission)  
+**Model Weights (Hugging Face):** [`https://huggingface.co/sigaiorg/SigAI-9B-OPD`](https://huggingface.co/sigaiorg/SigAI-9B-OPD)
 
 ---
 
@@ -207,9 +208,9 @@ Our official submission (`sigai-9b-opd_sigai_2026-12-13`) is live at [`sierra-re
      --adapter /content/drive/MyDrive/tau2_opd/checkpoints/stage2_retail_qwen35_9b_v10/step_0010 \
      --output-dir /content/tau2_qwen35_9b_continual_v10_s10
    ```
-2. **Serve the merged model via OpenAI-compatible vLLM endpoint:**
+2. **Serve the merged model via OpenAI-compatible vLLM endpoint** (either from your local export or directly from Hugging Face [`sigaiorg/SigAI-9B-OPD`](https://huggingface.co/sigaiorg/SigAI-9B-OPD)):
    ```bash
-   vllm serve /content/tau2_qwen35_9b_continual_v10_s10 \
+   vllm serve sigaiorg/SigAI-9B-OPD \
      --served-model-name SigAI-9B-OPD \
      --dtype bfloat16 --max-model-len 40960 --gpu-memory-utilization 0.88 \
      --enable-prefix-caching --enable-auto-tool-choice \

@@ -1,6 +1,7 @@
 # SigAI-9B-OPD (`tau2-opd-continual`)
 
-**Author:** Panchanathan Ganesh (`pganesh@equatellc.com`) — **Sig AI**
+**Author:** Panchanathan Ganesh (`pganesh@equatellc.com`) — **Sig AI**  
+**Model Weights (Hugging Face):** [`sigaiorg/SigAI-9B-OPD`](https://huggingface.co/sigaiorg/SigAI-9B-OPD)
 
 Single-GPU continual post-training for **$\tau^2$-Bench (`Airline` $\rightarrow$ `Retail` + `Telecom`)** on **`Qwen/Qwen3.5-9B`**, using **On-Policy Self-SFT**, **Merged-Ref Stabilized Dr.GRPO + Grounded Hint Self-Distillation**, and **Zero-Extra-VRAM Frozen-Adapter Schulman $k_3$ Reverse-KL Replay**.
 
@@ -113,7 +114,8 @@ TAU2_DATA_DIR=.tools/tau2-bench/data PYTHONPATH=src python scripts/audit_dataset
 4. **Stage 1 Airline (~5.5h, Cell 6):** Runs `collect_onpolicy_sft.py` $\rightarrow$ `train_sft.py` $\rightarrow$ SFT holdout gate $\rightarrow$ 20-step `train.py --config configs/stage1_airline_grpo.yaml` $\rightarrow$ Airline holdout eval, exporting `airline_frozen`.
 5. **Stage 2 Retail + Airline Replay & Unified 3-Domain Eval (~3.2h, Cell 9):** Runs Base Retail eval (cached) $\rightarrow$ 20-step `train.py --config configs/stage2_retail_replay.yaml` $\rightarrow$ unified 3-domain evaluation (`Airline` $20\times 8$, `Retail` $40\times 4$, `Telecom` $40\times 4$) reporting exact `pass@1`, `pass^k`, 3-domain macro average, and Airline BWT.
 
-### 3. Export Merged Checkpoint for `vllm serve` / Official `taubench.com` Submission
+### 3. Serve Published Weights or Export Merged Checkpoint for `vllm serve` / Official `taubench.com` Submission
+Pre-merged BF16 weights are published on Hugging Face at **[`sigaiorg/SigAI-9B-OPD`](https://huggingface.co/sigaiorg/SigAI-9B-OPD)** (serve directly via `vllm serve sigaiorg/SigAI-9B-OPD ...`), or export locally from checkpoints:
 ```bash
 python scripts/export_merged_model.py \
   --base-model /content/sft_merged_qwen35_9b_v10 \
