@@ -9,16 +9,16 @@ Engineered to run end-to-end on a **single 80–96GB GPU** (Google Colab Ultra �
 
 ---
 
-## Official `tau2-bench` Leaderboard Results (`SigAI-9B-OPD`, `gpt-4.1-2025-04-14`, 1,112 Episodes)
+## Official `tau2-bench` Leaderboard Results (`SigAI-9B-OPD`, `gpt-4.1-2025-04-14`, 1,111 Valid Episodes)
 
-Evaluated unmodified via `tau2 run` (`tau2-bench v2.0.0`, `gpt-4.1-2025-04-14` user simulator, `4` trials/task, `vllm serve` with `--tool-call-parser qwen3_coder --reasoning-parser qwen3`, `temperature=0.6, top_p=0.95, presence_penalty=1.5, max_tokens=8192`). Verified by `tau2 submit validate` and `tau2.scripts.leaderboard.review_submission`.
+Evaluated unmodified via `tau2 run` (`tau2-bench v2.0.0`, commit `c06b07dd`, `gpt-4.1-2025-04-14` user simulator, `4` trials/task, `vllm serve` with `--tool-call-parser qwen3_coder --reasoning-parser qwen3`, `temperature=0.6, top_p=0.95, presence_penalty=1.5, max_tokens=8192`). Task version: English `text` language-pack `base` split (`pack_revision: voice-v2-entity-order-v5-schema3-textneutral-voiceclauses`; Airline & Retail `domain_revision: voice-v2-frozen50-v1`, Telecom `domain_revision: voice-v2-normal-auth-frozen50-v1`; `domain_tools_version: speech-identity-v1`; `runtime_rules_version: regional-tools-v1`). Retail metrics exclude `1` `infrastructure_error` simulation (`task_id=60`, `trial=1`), leaving `455/456` valid simulations and `min_k = 3` (so Retail `pass^4` is omitted as unsupported).
 
-| Domain | Tasks × Trials | Official `pass^1` | `pass^2` | `pass^3` | `pass^4` | Strictly Unseen Locked `test` `pass^1` |
+| Domain | Valid Sims (`Tasks × Trials`) | Official `pass^1` | `pass^2` | `pass^3` | `pass^4` | Strictly Unseen Locked `test` `pass^1` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Airline** | `50 × 4` (`200`) | **`82.50%`** | `73.00%` | `66.50%` | **`62.00%`** | **`82.50%`** *(0 overfitting vs. seen train `82.50%`)* |
-| **Retail** | `114 × 4` (`456`) | **`82.02%`** | `71.49%` | `64.47%` | **`59.65%`** | **`85.00%`** *(+4.6 pts higher than seen train `80.41%`)* |
-| **Telecom** *(100% 0-shot!)* | `114 × 4` (`456`) | **`99.12%`** | `98.25%` | `97.37%` | **`96.49%`** | **`98.12%`** *(p^4 = `92.50%`)* |
-| **3-Domain Macro Avg** | **`278 × 4` (`1,112`)** | **`87.88%`** | **`80.91%`** | **`76.11%`** | **`72.71%`** | **`88.54%`** *(exceeds full base split!)* |
+| **Airline** | `200 / 200` (`50 × 4`) | **`82.50%`** | `73.00%` | `66.50%` | **`62.00%`** | **`82.50%`** *(0 overfitting vs. seen train `82.50%`)* |
+| **Retail** | `455 / 456` (`114 × 4`, 1 infra err excl.) | **`82.24%`** | `71.93%` | `65.13%` | `—` *(N/A, `min_k=3`)* | **`85.62%`** *(+5.2 pts higher than seen train `80.41%`)* |
+| **Telecom** *(100% 0-shot!)* | `456 / 456` (`114 × 4`) | **`99.12%`** | `98.25%` | `97.37%` | **`96.49%`** | **`98.12%`** *(p^4 = `92.50%`)* |
+| **3-Domain Macro Avg** | **`1,111 / 1,112` (`278 × 4`)** | **`87.95%`** | **`81.06%`** | **`76.33%`** | `—` *(Retail `pass^4` N/A)* | **`88.75%`** *(exceeds full base split!)* |
 
 ## Continual Learning & BWT Ablations (Locked Holdout Splits, `gemini-3.8-flash`)
 
